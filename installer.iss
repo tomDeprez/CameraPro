@@ -1,4 +1,4 @@
-; Installer for CameraPro (Inno Setup 6). Built by build.py, which passes the version: ISCC /DAppVersion=1.0.0 installer.iss
+﻿; Installer for CameraPro (Inno Setup 6). Built by build.py, which passes the version: ISCC /DAppVersion=1.0.0 installer.iss
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
