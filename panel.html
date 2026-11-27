@@ -362,6 +362,10 @@
         <option value="max">Max</option>
       </select>
     </label>
+    <label class="wide" style="display:flex;align-items:center;gap:10px;font-size:14px;color:var(--text)">
+      <input type="checkbox" name="enhance" style="width:20px;height:20px;flex:none">
+      Améliorer l'image : plus nette, un peu plus de contraste et de couleur
+    </label>
   </div>
   <p class="hint" id="source-rate" style="margin:10px 0 0;text-align:left"></p>
   <img id="link-qr" alt="QR code du lien de la source">
@@ -533,6 +537,7 @@ function renderSource(s) {
   sync(sourceField('size'), `${c.width}x${c.height}`);
   sync(sourceField('fps'), c.fps);
   sync(sourceField('quality'), c.quality);
+  sourceField('enhance').checked = Boolean(c.enhance);
   const mbit = Math.min(80, c.width * c.height * c.fps * FACTORS[c.quality] / 1e6);
   $('source-rate').textContent = `Cette source envoie environ ${mbit.toFixed(0)} Mbit/s. Si son flux passe à Moyen ou Mauvais, baissez la qualité d'un cran.`;
   $('link-hint').textContent = c.kind === 'screen'
@@ -741,7 +746,7 @@ function render(s) {
 $('source-fields').onchange = () => {
   const [width, height] = sourceField('size').value.split('x').map(Number);
   call('POST', `/api/cameras/${shown}`, { kind: sourceField('kind').value, width, height,
-    fps: Number(sourceField('fps').value), quality: sourceField('quality').value });
+    fps: Number(sourceField('fps').value), quality: sourceField('quality').value, enhance: sourceField('enhance').checked });
 };
 
 $('master').onclick = async () => {

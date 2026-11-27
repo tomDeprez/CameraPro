@@ -31,6 +31,7 @@ from pathlib import Path
 
 import aiohttp
 import av
+import cv2
 import numpy as np
 import pyvirtualcam
 import segno
@@ -43,7 +44,7 @@ from alerts import KINDS, Alerts
 from faces import Faces
 from scenes import FITS, TRANSITIONS, Compositor, clean_layers, even, planes
 
-VERSION = "1.0.3"  # also read by build.py; a release is tagged "v" + this
+VERSION = "1.0.4"  # also read by build.py; a release is tagged "v" + this
 RELEASES = "https://api.github.com/repos/tomDeprez/CameraPro/releases/latest"
 FROZEN = getattr(sys, "frozen", False)  # True in the installed program (PyInstaller), False when run from source
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))  # the pages and scripts served to browsers
@@ -60,7 +61,7 @@ SIZES = {(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160), (720, 1280), (10
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 SOCKET_BUFFER = 8 << 20  # room for a whole raw picture on the local sockets feeding ffmpeg
 # A source is a phone camera or another computer's screen; each has its own capture settings.
-SOURCE = {"kind": "camera", "width": 1920, "height": 1080, "fps": 30, "quality": "high"}
+SOURCE = {"kind": "camera", "width": 1920, "height": 1080, "fps": 30, "quality": "high", "enhance": False}
 DEFAULTS = {
     "width": 1920, "height": 1080, "fps": 30, "audio_device": "",  # the program picture
     "cameras": [{"id": 1, **SOURCE}], "live": 1,
@@ -141,6 +142,26 @@ def compose(frame, dw, dh, scaler):
     return centred(scaler.reformat(frame, w, h, "yuv420p").to_ndarray().reshape(-1), w, h, dw, dh)
 
 
+# One thread for OpenCV: on all cores its idle workers spin, and a 3 ms filter then costs 20 ms of processor.
+cv2.setNumThreads(1)
+CONTRAST = np.clip((np.arange(256) - 128) * 1.06 + 128, 0, 255).astype(np.uint8)  # 6 % more, around mid-grey
+SHARPEN = np.array([[0, -0.3, 0], [-0.3, 2.2, -0.3], [0, -0.3, 0]], np.float32)  # each pixel against its 4 neighbours
+
+
+def enhance(native, w, h):
+    """A sharper, slightly more vivid copy of a flat I420 picture.
+
+    Done once per decoded picture, so every output shows it; under 3 ms of processor at 1080p.
+    """
+    out = np.empty_like(native)
+    (y, u, v), (sharp, more_u, more_v) = planes(native, w, h), planes(out, w, h)
+    cv2.filter2D(y, -1, SHARPEN, dst=sharp)
+    cv2.LUT(sharp, CONTRAST, dst=sharp)
+    for plane, target in ((u, more_u), (v, more_v)):
+        cv2.addWeighted(plane, 1.12, plane, 0, 128 * (1 - 1.12), dst=target)  # colours 12 % further from grey
+    return out
+
+
 def centred(image, w, h, dw, dh):
     """A w x h I420 picture in the middle of a black dw x dh one (w <= dw, h <= dh)."""
     if (w, h) == (dw, dh):
@@ -177,6 +198,11 @@ def _selfcheck():
     y = planes(compose(tall, 640, 360, scaler), 640, 360)[0]
     assert y[:, :200].max() == 0 and y[:, 300:340].min() > 200, "bars on the sides, picture in the middle"
     assert planes(compose(tall, 360, 640, scaler), 360, 640)[0].min() > 200, "same shape: untouched"
+    edge = np.full(64 * 64 * 3 // 2, 128, np.uint8)
+    planes(edge, 64, 64)[0][:, 32:] = 160  # a soft step from 128 to 160
+    better = planes(enhance(edge, 64, 64), 64, 64)
+    assert better[0][5, 5] == 128 and better[1][5, 5] == 128, "flat grey stays as it is"
+    assert better[0][5, 31] < 128 and better[0][5, 32] > 160, "an edge gets steeper on both sides"
 
 
 _selfcheck()
@@ -223,9 +249,9 @@ class Output:
         self.source = None
         self.show(self.black)
 
-    def feed(self, phone, data):
+    def feed(self, phone, data, improve=False):
         """Decodes for the live source and shows it. Returns the frames shown; 0 asks for a keyframe."""
-        shown = phone.decode(data)
+        shown = phone.decode(data, improve)
         if shown:
             frame, native = phone.picture
             self.source = frame.width, frame.height
@@ -503,14 +529,22 @@ class Phone:
         self.scaler = VideoReformatter()
         self.pool = ThreadPoolExecutor(max_workers=1)  # decodes this source when it is on air but not the live one
 
-    def decode(self, data):
-        """Returns the number of frames decoded; 0 means the decoder needs a keyframe."""
+    def decode(self, data, improve=False):
+        """Returns the number of frames decoded; 0 means the decoder needs a keyframe.
+
+        improve: the source's "improve the picture" setting.
+        """
         try:
             frames = self.ctx.decode(av.Packet(data))
         except av.error.FFmpegError:
             return 0
         for frame in frames:
-            self.picture = frame, compose(frame, frame.width, frame.height, self.scaler)  # same size: just the pixels
+            w, h = frame.width, frame.height
+            native = compose(frame, w, h, self.scaler)  # same size: just the pixels
+            if improve and not (w % 2 or h % 2):
+                native = enhance(native, w, h)
+                frame = av.VideoFrame.from_ndarray(native.reshape(h * 3 // 2, w), "yuv420p")  # what the scenes scale from
+            self.picture = frame, native
         return len(frames)
 
 
@@ -703,10 +737,11 @@ async def phone_socket(request):
                 # One worker thread per job: frames stay ordered, and a slow decode back-pressures
                 # the socket so the source drops frames instead of piling up latency. The live
                 # source also feeds the virtual camera, which only studio.pool may touch.
+                improve = bool((studio.camera(cam) or {}).get("enhance"))
                 if cam == studio.settings["live"]:
-                    shown = await loop.run_in_executor(studio.pool, studio.output.feed, phone, body)
+                    shown = await loop.run_in_executor(studio.pool, studio.output.feed, phone, body, improve)
                 else:
-                    shown = await loop.run_in_executor(phone.pool, phone.decode, body)
+                    shown = await loop.run_in_executor(phone.pool, phone.decode, body, improve)
                 if not shown and loop.time() - phone.asked > 1:
                     phone.asked = loop.time()
                     await ws.send_json({"type": "key"})  # phones only send keyframes on request
@@ -793,7 +828,8 @@ async def set_camera(request):
     kind, quality = body.get("kind", c["kind"]), body.get("quality", c["quality"])
     if size not in SIZES or fps not in (30, 60) or kind not in ("camera", "screen") or quality not in QUALITY:
         raise web.HTTPBadRequest(text="Réglage de source non pris en charge.")
-    c |= {"kind": kind, "width": size[0], "height": size[1], "fps": fps, "quality": quality}
+    c |= {"kind": kind, "width": size[0], "height": size[1], "fps": fps, "quality": quality,
+          "enhance": body["enhance"] if isinstance(body.get("enhance"), bool) else bool(c.get("enhance"))}
     studio.save()
     await studio.configure()
     return reply(studio)

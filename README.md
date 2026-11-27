@@ -34,6 +34,7 @@
 | **Multistream** | Twitch, Kick et TikTok en même temps, chacun dans son format : 1920 × 1080 horizontal, 1080 × 1920 vertical, débit et cadrage au choix. |
 | **Scènes par plateforme** | Un éditeur glisser-déposer par live : posez les sources sur le canevas, déplacez-les et redimensionnez-les avec des guides aimantés, choisissez forme (rectangle, coins arrondis, cercle) et contour (ligne, néon, dégradé, ombre). Modèles prêts à l'emploi, plusieurs templates, annulation avec Ctrl+Z, enregistrement explicite : le direct ne change qu'au moment où vous enregistrez. Sous le moniteur, choisissez le template envoyé aux lives (transition au choix : fondu, glissement, volet, fondu au noir) et la plateforme dont vous voulez voir le rendu réel. |
 | **Suivi des visages** | Par live ou par calque : le cadre zoome sur votre visage, et recule pour montrer tout le monde quand quelqu'un vous rejoint. Détection légère, cinq fois par seconde. |
+| **Image améliorée** | Par source : plus nette, un peu plus de contraste et de couleur. Appliqué une fois à la réception, donc visible sur toutes les sorties ; environ 0,15 cœur par source en 1080p. |
 | **Alertes** | Abonnement, cadeau, raid, bits, follow : le pseudo s'affiche sur le live avec un jingle. Jingles originaux fournis, ou vos propres sons. |
 | **TikTok sans clé de stream** | La caméra virtuelle peut montrer le rendu d'un live, scènes comprises : TikTok LIVE Studio la prend comme caméra. |
 | **Chat unifié** | Les messages Twitch et Kick au même endroit, avec le nombre de spectateurs par plateforme et le total. |
