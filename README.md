@@ -33,6 +33,9 @@
 | **Plusieurs sources** | Autant de téléphones et d'écrans que voulu, chacun avec sa définition, ses images par seconde et sa qualité. Un clic pour changer de source en plein direct. |
 | **Multistream** | Twitch, Kick et TikTok en même temps, chacun dans son format : 1920 × 1080 horizontal, 1080 × 1920 vertical, débit et cadrage au choix. |
 | **Scènes par plateforme** | Un éditeur glisser-déposer par live : posez les sources sur le canevas, déplacez-les et redimensionnez-les avec des guides aimantés, choisissez forme (rectangle, coins arrondis, cercle) et contour (ligne, néon, dégradé, ombre). Modèles prêts à l'emploi, plusieurs templates, annulation avec Ctrl+Z, enregistrement explicite : le direct ne change qu'au moment où vous enregistrez. Sous le moniteur, choisissez le template envoyé aux lives (transition au choix : fondu, glissement, volet, fondu au noir) et la plateforme dont vous voulez voir le rendu réel. |
+| **Suivi des visages** | Par live ou par calque : le cadre zoome sur votre visage, et recule pour montrer tout le monde quand quelqu'un vous rejoint. Détection légère, cinq fois par seconde. |
+| **Alertes** | Abonnement, cadeau, raid, bits, follow : le pseudo s'affiche sur le live avec un jingle. Jingles originaux fournis, ou vos propres sons. |
+| **TikTok sans clé de stream** | La caméra virtuelle peut montrer le rendu d'un live, scènes comprises : TikTok LIVE Studio la prend comme caméra. |
 | **Chat unifié** | Les messages Twitch et Kick au même endroit, avec le nombre de spectateurs par plateforme et le total. |
 | **Contrôle du flux** | Indicateur Bon / Moyen / Mauvais sur chaque source et chaque live, images perdues, débit réel. |
 
@@ -114,7 +117,9 @@ image perdue, environ un cœur de processeur pour les trois encodeurs.
 |---|---|
 | `server.py` | Serveur : sources, caméra virtuelle, son, lives, API de la régie |
 | `scenes.py` | Scènes : plusieurs sources dessinées sur le canevas d'un live, formes et contours |
-| `chat.py` | Chat et spectateurs Twitch et Kick |
+| `faces.py` | Suivi des visages (YuNet, via OpenCV) |
+| `alerts.py` | Alertes : bannière au pseudo et jingles |
+| `chat.py` | Chat, spectateurs et événements Twitch et Kick |
 | `panel.html` | La régie (sur le PC, `localhost` uniquement) |
 | `editor.js`, `editor.css` | L'éditeur de scènes de la régie |
 | `index.html` | La page ouverte sur le téléphone ou sur l'autre PC |
@@ -131,5 +136,9 @@ image perdue, environ un cœur de processeur pour les trois encodeurs.
   [VB-CABLE](https://vb-audio.com/Cable/). Les lives, eux, reçoivent toujours le son.
 - Les scènes sont dessinées par le processeur : comptez environ un demi-cœur par live en 1080p avec deux sources
   animées. Sans scène, un live coûte beaucoup moins (le recadrage est fait par `ffmpeg`).
-- La caméra virtuelle montre la source en direct, pas les scènes.
+- Les follows Twitch ne déclenchent pas d'alerte : Twitch ne les annonce qu'à une application connectée au compte.
+- Les alertes Kick reposent sur des noms d'événements non documentés, jamais observés en direct ici.
+- CameraPro ne récupère pas de clé TikTok avec vos cookies : cela passe par l'interface privée de TikTok, casse à
+  chaque changement et expose le compte à une suspension. Deux voies sûres : la clé officielle de TikTok LIVE Producer
+  si votre compte y a droit, ou TikTok LIVE Studio avec la caméra virtuelle de CameraPro.
 - Pas d'images, de textes ni de volume par source dans les scènes pour l'instant.

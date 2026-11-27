@@ -39,9 +39,11 @@ from aiohttp import WSMsgType, web
 from av.video.reformatter import VideoReformatter
 
 from chat import Chat
-from scenes import TRANSITIONS, Compositor, clean_layers, even, planes
+from alerts import KINDS, Alerts
+from faces import Faces
+from scenes import FITS, TRANSITIONS, Compositor, clean_layers, even, planes
 
-VERSION = "1.0.2"  # also read by build.py; a release is tagged "v" + this
+VERSION = "1.0.3"  # also read by build.py; a release is tagged "v" + this
 RELEASES = "https://api.github.com/repos/tomDeprez/CameraPro/releases/latest"
 FROZEN = getattr(sys, "frozen", False)  # True in the installed program (PyInstaller), False when run from source
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))  # the pages and scripts served to browsers
@@ -65,6 +67,10 @@ DEFAULTS = {
     # A template holds one scene (a list of layers, see scenes.py) per live; "template" is the one on air.
     "templates": [], "template": 0,
     "transition": "fade", "transition_ms": 500,  # how lives go from one template's scene to the next
+    # 0: the virtual camera shows the live source. A live's id: it shows what that live sends, so
+    # a program that only takes a camera (TikTok LIVE Studio) can broadcast the scenes.
+    "camera_shows": 0,
+    "alerts": False,  # banners and jingles for follows, subscriptions, gifts, raids and cheers
     "streams": [
         {"id": 1, "name": "Twitch", "url": "rtmp://live.twitch.tv/app", "key": "", "channel": "",
          "width": 1920, "height": 1080, "fps": 30, "kbps": 6000, "fit": "fill"},
@@ -132,16 +138,25 @@ def compose(frame, dw, dh, scaler):
     scale = min(dw / frame.width, dh / frame.height)
     w = max(2, round(frame.width * scale) // 2 * 2)
     h = max(2, round(frame.height * scale) // 2 * 2)
-    image = scaler.reformat(frame, w, h, "yuv420p").to_ndarray().reshape(-1)
+    return centred(scaler.reformat(frame, w, h, "yuv420p").to_ndarray().reshape(-1), w, h, dw, dh)
+
+
+def centred(image, w, h, dw, dh):
+    """A w x h I420 picture in the middle of a black dw x dh one (w <= dw, h <= dh)."""
     if (w, h) == (dw, dh):
         return image
     out = np.zeros(dw * dh * 3 // 2, np.uint8)
     out[dw * dh :] = 128
-    cw, ch = min(w, dw), min(h, dh)  # the part in common, centred in both
-    sx, sy, dx, dy = (w - cw) // 4 * 2, (h - ch) // 4 * 2, (dw - cw) // 4 * 2, (dh - ch) // 4 * 2
+    x, y = (dw - w) // 4 * 2, (dh - h) // 4 * 2
     for d, s, k in zip(planes(out, dw, dh), planes(image, w, h), (1, 2, 2)):
-        d[dy // k : (dy + ch) // k, dx // k : (dx + cw) // k] = s[sy // k : (sy + ch) // k, sx // k : (sx + cw) // k]
+        d[y // k : (y + h) // k, x // k : (x + w) // k] = s
     return out
+
+
+def whole(fit):
+    """The scene of a live that has none: one layer, the live source, over the whole canvas."""
+    return [{"source": 0, "x": 0, "y": 0, "w": 1, "h": 1, "fit": fit, "shape": "rect", "style": "none",
+             "color": "#ffffff"}]
 
 
 def health(fps, target, dropped=0):
@@ -183,21 +198,26 @@ class Output:
 
     def __init__(self):
         self.scaler = VideoReformatter()  # one per thread that scales: they are not thread-safe
+        self.lock = threading.RLock()  # the camera is written by the decoding thread or by the program clock
+        self.scene = False  # True: the program clock draws a live's scene on the camera, feed() only decodes
 
     def open(self, w, h, fps):
         # shortcut: the old camera is closed before the new one is known to open (the
         # driver allows a single producer), so a failure here leaves no camera until restart.
-        if self.cam:
-            self.cam.close()
-        self.cam = pyvirtualcam.Camera(w, h, fps, fmt=pyvirtualcam.PixelFormat.I420, backend="obs")
-        self.w, self.h, self.fps = w, h, fps
-        self.black = np.zeros(w * h * 3 // 2, np.uint8)
-        self.black[w * h :] = 128
-        self.blank()
+        with self.lock:
+            if self.cam:
+                self.cam.close()
+            self.cam = pyvirtualcam.Camera(w, h, fps, fmt=pyvirtualcam.PixelFormat.I420, backend="obs")
+            self.w, self.h, self.fps = w, h, fps
+            self.black = np.zeros(w * h * 3 // 2, np.uint8)
+            self.black[w * h :] = 128
+            self.blank()
 
     def show(self, image):
-        self.frame = image, self.w, self.h  # one tuple, so readers never see a size mismatch
-        self.cam.send(image)
+        with self.lock:
+            if len(image) == len(self.black):  # a picture drawn for the size the camera had a moment ago is dropped
+                self.frame = image, self.w, self.h  # one tuple, so readers never see a size mismatch
+                self.cam.send(image)
 
     def blank(self):
         self.source = None
@@ -209,7 +229,8 @@ class Output:
         if shown:
             frame, native = phone.picture
             self.source = frame.width, frame.height
-            self.show(native if self.source == (self.w, self.h) else compose(frame, self.w, self.h, self.scaler))
+            if not self.scene:
+                self.show(native if self.source == (self.w, self.h) else compose(frame, self.w, self.h, self.scaler))
         return shown
 
 
@@ -241,12 +262,27 @@ class Audio:
 
     def __init__(self):
         self.feeds = {}  # source id -> (buffer for the output device, buffer for the lives)
+        self.sounds, self.sounds_lock = [], threading.Lock()  # one-shot sounds being played, see play()
         self.stream, self.device, self.error, self.peak = None, "", "", 0.0
+
+    def play(self, samples):
+        """Mixes a finished sound (an alert's jingle) into both outputs, from its start."""
+        with self.sounds_lock:
+            self.sounds.append((samples, time.monotonic(), {}))
 
     def mixed(self, which, size):
         total = np.zeros(size // 2, np.int32)
         for buffers in list(self.feeds.values()):
             total += np.frombuffer(buffers[which].pull(size), np.int16)
+        with self.sounds_lock:
+            # an output that is not running never reads its part: sounds are dropped by age instead
+            now = time.monotonic()
+            self.sounds = [s for s in self.sounds if now - s[1] < len(s[0]) / (AUDIO_RATE * 2) + 5]
+            for samples, _, taken in self.sounds:  # taken: {output: bytes it has already played}
+                at = taken.get(which, 0)
+                taken[which] = at + size
+                chunk = np.frombuffer(samples[at : at + size], np.int16)
+                total[: len(chunk)] += chunk
         return np.clip(total, -32768, 32767).astype(np.int16).tobytes()
 
     @staticmethod
@@ -328,11 +364,12 @@ def stream_command(conf, size, clock, encoder, picture_port, sound_port):
 class Stream:
     """One live destination: an ffmpeg child frames the source to its format, encodes and sends it."""
 
-    def __init__(self, conf, size, fps, encoder, composed):
+    def __init__(self, conf, size, fps, encoder, composed, overlay):
         # composed: this live has scenes, so its pictures are drawn here at its own format.
         # Otherwise size is the live source's own picture size when the live starts: its pixels
         # reach ffmpeg untouched and ffmpeg frames them. fps: rate of the program clock.
         self.conf, self.size, self.fps, self.composed = dict(conf), size, fps, composed
+        self.overlay = overlay  # overlay(picture, w, h): draws the alert on screen over a composed picture
         self.state, self.error, self.last_error = "starting", "", ""
         self.stats, self.dropped = {"sent_fps": 0, "sent_kbps": 0}, 0
         # Two feeds with a thread each: ffmpeg reads them independently, so one thread writing
@@ -378,16 +415,15 @@ class Stream:
         black[w * h :] = 128
         compositor = Compositor(w, h) if self.composed else None
         # the scene used when the template on air has none for this live: the live source, whole canvas
-        whole = [{"source": 0, "x": 0, "y": 0, "w": 1, "h": 1, "fit": self.conf["fit"],
-                  "shape": "rect", "style": "none", "color": "#ffffff"}]
+        default = whole(self.conf["fit"])
 
         def framed(program):
             nonlocal shown, image
-            layers, pictures, live, scene, change = program
+            layers, pictures, live, scene, change, faces = program
             if compositor:
                 if not layers:
-                    whole[0]["source"], layers = live, whole
-                return compositor.render(layers, pictures, scene, change)
+                    default[0]["source"], layers = live, default
+                return self.overlay(compositor.render(layers, pictures, scene, change, faces), w, h)
             picture = pictures.get(live)
             if picture is None:
                 return black
@@ -492,6 +528,15 @@ class Studio:
         self.output, self.audio, self.chat = Output(), Audio(), Chat()
         self.output.open(self.settings["width"], self.settings["height"], self.settings["fps"])
         self.audio.open(self.settings["audio_device"])
+        self.faces = Faces(self)
+        self.alerts = Alerts(self.audio.play, DATA / "sounds")
+        self.alerts.enabled = self.settings["alerts"]
+        self.chat.on_event = self.celebrate
+
+    def celebrate(self, platform, kind, name, detail=""):
+        """A follow, subscription, gift, raid or cheer: listed in the chat and, when alerts are on, shown on the lives."""
+        self.chat.add(platform, name, KINDS[kind] + (f" : {detail}" if detail else ""))
+        self.alerts.add(kind, name, detail)
 
     def save(self):
         self.path.write_text(json.dumps(self.settings, indent=2), "utf-8")
@@ -509,6 +554,16 @@ class Studio:
     def template(self):
         """The template on air, or None."""
         return next((t for t in self.settings["templates"] if t["id"] == self.settings["template"]), None)
+
+    def focus_sources(self):
+        """Sources whose faces must be found: those shown by something set to follow the faces."""
+        template, s = self.template(), self.settings
+        scenes = template["scenes"] if template else {}
+        wanted = {layer["source"] for layers in scenes.values() for layer in layers if layer["fit"] == "faces"}
+        # a live without a scene shows the live source, framed the way its own setting says
+        if any(conf["fit"] == "faces" and not scenes.get(str(conf["id"])) for conf in s["streams"]):
+            wanted.add(s["live"])
+        return wanted
 
     def on_air(self):
         """Sources that must send pictures: the live one and those placed in the scenes on air."""
@@ -555,7 +610,8 @@ class Studio:
                           "health": health(run.stats["sent_fps"], run.conf["fps"]) if run.state == "live" else ""}
             streams.append(entry)
         return {
-            "settings": {k: s[k] for k in ("width", "height", "fps", "audio_device", "transition", "transition_ms")},
+            "settings": {k: s[k] for k in ("width", "height", "fps", "audio_device", "transition", "transition_ms",
+                                           "camera_shows", "alerts")},
             "source": out.source, "camera_device": out.cam.device, "cameras": cameras, "streams": streams,
             "templates": s["templates"], "template": s["template"],
             "version": VERSION, "update": self.update,
@@ -569,10 +625,12 @@ STUDIO = web.AppKey("studio", Studio)
 
 
 def program(studio):
-    """Clock of the live streams: one program frame and its slice of sound per tick."""
-    due = time.perf_counter()
+    """Clock of the outputs: per tick, one program frame and its slice of sound for each running
+    live, and the virtual camera's picture when it is set to show a live's scene."""
+    due, painter, default, shown = time.perf_counter(), None, whole("fill"), None
     while True:
-        fps = studio.output.fps
+        s, out = studio.settings, studio.output
+        fps = out.fps
         due += 1 / fps
         wait = due - time.perf_counter()
         if wait > 0:
@@ -580,14 +638,33 @@ def program(studio):
         else:
             due = time.perf_counter()  # fell behind: resume from now instead of bursting
         live = [stream for stream in list(studio.streams.values()) if stream.active]
+        on_camera = next((c for c in s["streams"] if c["id"] == s["camera_shows"]), None)
+        out.scene = bool(on_camera)
+        if not live and not on_camera:
+            continue
+        template = studio.template()
+        pictures = {cam: phone.picture for cam, phone in list(studio.phones.items()) if phone.picture}
+        change = s["transition"], round(s["transition_ms"] * fps / 1000)
+        faces = dict(studio.faces.boxes)
         if live:
             pcm = studio.audio.mixed(1, AUDIO_RATE // fps * 2)
-            template = studio.template()
-            pictures = {cam: phone.picture for cam, phone in list(studio.phones.items()) if phone.picture}
             for stream in live:
                 scene = template["scenes"].get(str(stream.conf["id"])) if template else None
-                change = studio.settings["transition"], round(studio.settings["transition_ms"] * fps / 1000)
-                stream.push((scene, pictures, studio.settings["live"], studio.settings["template"], change), pcm)
+                stream.push((scene, pictures, s["live"], s["template"], change, faces), pcm)
+        if on_camera:
+            # The live's picture keeps its own shape on the camera: centred, with bars if the shapes differ.
+            shrink = min(out.w / on_camera["width"], out.h / on_camera["height"])
+            w, h = even(on_camera["width"] * shrink), even(on_camera["height"] * shrink)
+            if painter is None or (painter.w, painter.h) != (w, h):
+                painter = Compositor(w, h)
+            layers = template["scenes"].get(str(on_camera["id"])) if template else None
+            if not layers:
+                default[0]["source"], default[0]["fit"], layers = s["live"], on_camera["fit"], default
+            image = painter.render(layers, pictures, s["template"], change, faces)
+            image = studio.alerts.draw(image, w, h)
+            if image is not shown:  # a scene that stands still is sent once
+                shown = image
+                out.show(centred(image, w, h, out.w, out.h))
 
 
 # ---- phones (HTTPS, LAN) ----
@@ -680,6 +757,10 @@ async def set_settings(request):
             raise web.HTTPConflict(text="Arrêtez les diffusions avant de changer l'image.")
         s["width"], s["height"], s["fps"] = picture
         await asyncio.get_running_loop().run_in_executor(studio.pool, studio.output.open, *picture)
+    if isinstance(body.get("alerts"), bool):
+        s["alerts"] = studio.alerts.enabled = body["alerts"]
+    if body.get("camera_shows") in [0] + [conf["id"] for conf in s["streams"]]:
+        s["camera_shows"] = body["camera_shows"]
     if body.get("transition") in TRANSITIONS:
         s["transition"] = body["transition"]
     if isinstance(body.get("transition_ms"), int):
@@ -795,8 +876,7 @@ async def preview(request):
         shrink = min(1, PREVIEW_SIDE / max(conf["width"], conf["height"]))
         w, h = even(conf["width"] * shrink), even(conf["height"] * shrink)
         compositor = Compositor(w, h)
-        whole = [{"source": 0, "x": 0, "y": 0, "w": 1, "h": 1, "fit": conf["fit"],
-                  "shape": "rect", "style": "none", "color": "#ffffff"}]
+        default = whole(conf["fit"])
     # Each viewer of a live draws it with its own compositor, so its pictures get their own slot.
     slot = f"stream {id(request)}" if conf else None
     try:
@@ -806,11 +886,12 @@ async def preview(request):
                 template = studio.template()
                 layers = template["scenes"].get(str(conf["id"])) if template else None
                 if not layers:
-                    whole[0]["source"], layers = s["live"], whole
+                    default[0]["source"], layers = s["live"], default
                 pictures = {cam: phone.picture for cam, phone in list(studio.phones.items()) if phone.picture}
                 change = s["transition"], round(s["transition_ms"] / 50)  # this loop runs 20 times a second
-                image = await loop.run_in_executor(None, compositor.render, layers, pictures, s["template"], change)
-                current = slot, image, w, h
+                image = await loop.run_in_executor(None, compositor.render, layers, pictures, s["template"], change,
+                                                   dict(studio.faces.boxes))
+                current = slot, studio.alerts.draw(image, w, h), w, h
             elif "source" in request.query and s["live"] in studio.phones and studio.phones[s["live"]].picture:
                 frame, native = studio.phones[s["live"]].picture
                 current = "source", native, frame.width, frame.height
@@ -939,7 +1020,7 @@ async def set_stream(request):
     channel = str(body.get("channel", conf["channel"])).strip().lstrip("@").lower()
     conf |= {"url": url, "key": str(body.get("key", conf["key"])).strip(), "channel": channel,
              "width": width, "height": height,
-             "fps": fps, "kbps": kbps, "fit": "fit" if body.get("fit", conf["fit"]) == "fit" else "fill"}
+             "fps": fps, "kbps": kbps, "fit": body["fit"] if body.get("fit") in FITS else conf["fit"]}
     studio.save()
     studio.chat.follow(studio.settings["streams"])
     return reply(studio)
@@ -959,9 +1040,11 @@ async def start_stream(request):
     out = studio.output
     # A live with a scene in any template is drawn here at its own format, so templates can be
     # swapped while it runs; a live without scenes takes the cheaper path (ffmpeg frames it).
-    composed = any(t["scenes"].get(str(conf["id"])) for t in studio.settings["templates"])
+    # Following faces and drawing alerts are done here too, so they also need this path.
+    composed = (conf["fit"] == "faces" or studio.settings["alerts"]
+                or any(t["scenes"].get(str(conf["id"])) for t in studio.settings["templates"]))
     size = (conf["width"], conf["height"]) if composed else out.source or (out.w, out.h)
-    studio.streams[conf["id"]] = Stream(conf, size, out.fps, encoder, composed)
+    studio.streams[conf["id"]] = Stream(conf, size, out.fps, encoder, composed, studio.alerts.draw)
     return reply(studio)
 
 
@@ -1012,6 +1095,19 @@ async def find_update(studio):
         pass  # offline, or no release yet: nothing to offer
 
 
+async def test_alert(request):
+    """Plays an alert as if it had just happened, to see and hear it."""
+    kind = (await request.json()).get("kind")
+    if kind not in KINDS:
+        raise web.HTTPBadRequest(text="Type d'alerte inconnu.")
+    studio = request.app[STUDIO]
+    if not studio.alerts.enabled:
+        raise web.HTTPConflict(text="Activez d'abord les alertes.")
+    studio.celebrate("Test", kind, "VotrePseudo", {"sub": "3 mois", "gift": "5 abonnements", "raid": "42 viewers",
+                                                   "bits": "100 bits"}.get(kind, ""))
+    return reply(studio)
+
+
 async def quit_app(request):
     request.app[STUDIO].quit.set()
     return web.json_response({})
@@ -1044,6 +1140,7 @@ async def serve():
         web.get(r"/{name:editor\.(?:js|css)}", panel_file), web.get("/api/thumbs", thumbs),
         web.post(r"/api/templates/{id:\d+}", save_template), web.delete(r"/api/templates/{id:\d+}", remove_template),
         web.post(r"/api/templates/{id:\d+}/air", air_template), web.post("/api/quit", quit_app),
+        web.post("/api/alerts/test", test_alert),
     ])
     for app, host, port, tls in ((phones, "0.0.0.0", PHONE_PORT, tls_context(studio.ip)),
                                  (panel, "127.0.0.1", PANEL_PORT, None)):

@@ -245,7 +245,10 @@
       <div class="toolbar" id="toolbar" hidden>
         <label>Source du calque <select id="layer-source"></select></label>
         <label>Cadrage
-          <select id="layer-fit"><option value="fill">Remplir (recadre les bords)</option><option value="fit">Tout afficher</option></select>
+          <select id="layer-fit">
+            <option value="fill">Remplir (recadre les bords)</option><option value="fit">Tout afficher</option>
+            <option value="faces">Suivre les visages (zoom automatique)</option>
+          </select>
         </label>
         <label>Forme
           <select id="layer-shape"><option value="rect">Rectangle</option><option value="round">Coins arrondis</option><option value="circle">Cercle</option></select>
@@ -290,7 +293,35 @@
             <select id="fps"><option>30</option><option>60</option></select>
           </label>
         </div>
+        <label style="margin-top:12px">La caméra virtuelle montre
+          <select id="camera-shows"></select>
+        </label>
         <p class="hint" id="output-hint"></p>
+        <p class="hint">TikTok sans clé de stream : choisissez ici « Le rendu TikTok » et une sortie 1080 × 1920, puis dans
+          TikTok LIVE Studio ajoutez une source Caméra et prenez « OBS Virtual Camera ». Vos scènes, le suivi des visages
+          et les transitions passent ainsi par TikTok LIVE Studio, sans rien lui demander d'autre.</p>
+      </div>
+      <div class="panel">
+        <h2>Alertes</h2>
+        <label style="display:flex;align-items:center;gap:10px;font-size:15px;color:var(--text)">
+          <input type="checkbox" id="alerts" style="width:20px;height:20px;flex:none">
+          Afficher le pseudo et jouer un jingle à chaque abonnement, cadeau, raid, bits ou follow
+        </label>
+        <p class="caption">Essayer une alerte (elle passe sur les lives en cours)</p>
+        <div class="actions" style="flex-wrap:wrap" id="alert-tests">
+          <button class="ghost" type="button" data-kind="follow">Follow</button>
+          <button class="ghost" type="button" data-kind="sub">Abonnement</button>
+          <button class="ghost" type="button" data-kind="gift">Cadeau</button>
+          <button class="ghost" type="button" data-kind="raid">Raid</button>
+          <button class="ghost" type="button" data-kind="bits">Bits</button>
+        </div>
+        <p class="hint">Twitch : abonnements, cadeaux, raids et bits (les follows demandent une connexion à votre compte, pas
+          encore possible). Kick : abonnements, cadeaux, raids et follows. Les jingles fournis sont originaux. Pour un
+          autre son, déposez un fichier nommé follow, sub, gift, raid ou bits (.wav, .mp3, .ogg) dans le dossier
+          « sounds » à côté de settings.json : un générique de dessin animé reste protégé, et son usage en live peut
+          faire couper votre diffusion.</p>
+        <p class="hint">Avec les alertes, chaque live est dessiné par CameraPro (plus de processeur), et un live déjà lancé
+          doit être relancé pour les afficher.</p>
       </div>
       <div class="panel">
         <h2>Son du téléphone</h2>
@@ -583,7 +614,8 @@ function buildStrip(x) {
     if (type === 'select') {
       field = el('select');
       const options = name === 'fps' ? [['30', '30'], ['60', '60']]
-        : [['fill', 'Remplir l\'image (recadre les bords)'], ['fit', 'Tout afficher (bandes noires)']];
+        : [['fill', 'Remplir l\'image (recadre les bords)'], ['fit', 'Tout afficher (bandes noires)'],
+           ['faces', 'Suivre les visages (zoom automatique)']];
       for (const [value, text] of options) field.append(new Option(text, value));
     } else {
       field = el('input');
@@ -646,6 +678,14 @@ function renderSetup(s) {
   sync($('size'), `${s.settings.width}x${s.settings.height}`);
   sync($('fps'), s.settings.fps);
   $('size').disabled = $('fps').disabled = locked;
+  const shows = $('camera-shows');
+  const choices = [[0, 'La source en direct'], ...s.streams.map(x => [x.id, `Le rendu ${x.name}`])];
+  if (shows.dataset.key !== JSON.stringify(choices)) {
+    shows.dataset.key = JSON.stringify(choices);
+    shows.replaceChildren(...choices.map(([id, text]) => new Option(text, id)));
+  }
+  sync(shows, s.settings.camera_shows);
+  $('alerts').checked = Boolean(s.settings.alerts);
   $('output-hint').textContent = 'Format de la caméra virtuelle et de l\'image de base des lives. ' +
     (locked ? 'Verrouillé pendant un live.' : 'Chaque source a ses propres réglages (type, définition, images par seconde, qualité) sur sa carte.');
   const audio = $('audio');
@@ -716,6 +756,11 @@ $('size').onchange = $('fps').onchange = () => {
   call('POST', '/api/settings', { width, height, fps: Number($('fps').value) });
 };
 $('audio').onchange = () => call('POST', '/api/settings', { audio_device: $('audio').value });
+$('camera-shows').onchange = () => call('POST', '/api/settings', { camera_shows: Number($('camera-shows').value) });
+$('alerts').onchange = () => call('POST', '/api/settings', { alerts: $('alerts').checked });
+$('alert-tests').onclick = event => {
+  if (event.target.dataset.kind) call('POST', '/api/alerts/test', { kind: event.target.dataset.kind });
+};
 
 // The picture lights the room: a tiny blurred copy of the monitor glows behind it.
 const glow = $('glow').getContext('2d');

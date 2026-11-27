@@ -26,6 +26,7 @@ if compiler is None:
 subprocess.run([sys.executable, "assets/make_art.py"], cwd=ROOT, check=True)
 subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed", "--name", "CameraPro",
                 "--icon", "assets/icon.ico", *(arg for page in PAGES for arg in ("--add-data", f"{page};.")),
+                "--add-data", "assets/face_detection_yunet_2023mar.onnx;assets",  # faces.py reads it at start
                 "server.py"], cwd=ROOT, check=True)
 subprocess.run([str(compiler), f"/DAppVersion={version}", "installer.iss"], cwd=ROOT, check=True)
 print(f"\nCameraPro {version}: {ROOT / 'dist' / 'CameraPro-Setup.exe'}")

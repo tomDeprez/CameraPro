@@ -4,9 +4,11 @@ A layer places a source in a rectangle given as fractions of the canvas:
 {"source": 2, "x": 0.7, "y": 0.68, "w": 0.26, "h": 0.26, "fit": "fill",
  "shape": "round", "style": "neon", "color": "#ff3d8b"}
 """
+import av
 import numpy as np
 from av.video.reformatter import VideoReformatter
 
+FITS = ("fill", "fit", "faces")  # cropped to cover the layer, whole with bars, or cropped around the faces
 SHAPES = ("rect", "round", "circle")
 STYLES = ("none", "line", "neon", "gradient", "shadow")
 HOT = ((124, 92, 255), (255, 61, 139), (255, 138, 61))  # the gradient outline: violet, pink, orange
@@ -47,6 +49,25 @@ def frame_boxes(y0, y1, x0, x1, m):
 def blend(dst, src, alpha):
     """dst = src where alpha is 256, dst where it is 0; alpha is a uint16 array."""
     dst[...] = (src * alpha + dst * (256 - alpha)) >> 8
+
+
+def face_window(fw, fh, aspect, box):
+    """Centre and width, in source pixels, of the window of shape `aspect` (w / h) that frames the faces.
+
+    box: (x0, y0, x1, y1) around every face, as fractions of the picture, or None. One face is
+    framed head and shoulders; several make the window as wide as it takes to hold them all,
+    wider than the picture is tall if need be (the layer then shows bars above and below).
+    Without a face it is the largest centred window: the same picture as "fill".
+    """
+    full = min(fw, fh * aspect)
+    if not box:
+        return fw / 2, fh / 2, full
+    x0, y0, x1, y1 = box
+    bw, bh = (x1 - x0) * fw, (y1 - y0) * fh
+    width = max(full / 3, bw * 2.4, bh * 3 * aspect)  # never closer than 3 times "fill"
+    if width > full:  # the comfortable framing does not fit: settle for holding every face
+        width = max(full, min(fw, bw * 1.15))
+    return (x0 + x1) / 2 * fw, (y0 + y1) / 2 * fh + bh * 0.3, width
 
 
 TRANSITIONS = ("cut", "fade", "slide", "wipe", "dip")
@@ -143,16 +164,18 @@ class Compositor:
         self.scalers, self.scaled, self.outlines = {}, {}, {}
         self.layers, self.frames, self.image = None, None, None
         self.scene, self.leaving = None, None  # leaving: (old picture, kind, step, steps) during a transition
+        self.faces, self.windows = {}, {}  # windows: layer index -> (where it is heading, where it looks now)
 
-    def render(self, layers, pictures, scene=None, change=("cut", 0)):
+    def render(self, layers, pictures, scene=None, change=("cut", 0), faces=None):
         """Flat I420 canvas; `pictures` maps a source id to (frame, the frame's own I420 pixels).
 
         scene: what identifies the scene (the template's id). When it changes, the picture goes
         from the old scene to the new one with `change`: (kind of transition, length in frames).
+        faces: {source id: box around its faces}, for the layers that follow the faces.
         """
         if scene != self.scene and self.image is not None and change[0] != "cut" and change[1] > 1:
             self.leaving = self.image, change[0], 0, change[1]
-        self.scene = scene
+        self.scene, self.faces = scene, faces or {}
         image = self._scene(layers, pictures)
         if self.leaving:
             old, kind, step, steps = self.leaving
@@ -163,7 +186,7 @@ class Compositor:
     def _scene(self, layers, pictures):
         frames = [pictures[layer["source"]][0] if layer["source"] in pictures else None for layer in layers]
         if layers is self.layers and len(frames) == len(self.frames) and all(
-                a is b for a, b in zip(frames, self.frames)):
+                a is b for a, b in zip(frames, self.frames)) and not any(layer["fit"] == "faces" for layer in layers):
             return self.image  # nothing moved: sources that stand still cost nothing
         out = np.zeros(self.w * self.h * 3 // 2, np.uint8)
         out[self.w * self.h :] = 128
@@ -183,7 +206,7 @@ class Compositor:
         outline = self.outlines.get(index)
         if outline is None or outline.spec != spec:
             outline = self.outlines[index] = Outline(*spec, self.w, self.h)
-        source = self._scaled(index, picture, w, h, layer["fit"]) if picture else None
+        source = self._scaled(index, picture, w, h, layer["fit"], self.faces.get(layer["source"])) if picture else None
         for k, plane in enumerate(canvas):
             s = 1 if k == 0 else 2
 
@@ -202,12 +225,45 @@ class Compositor:
                 blend(plane[y0 // s : y1 // s, x0 // s : x1 // s], colors[k > 0][k] if isinstance(
                     colors[k > 0][0], np.ndarray) else colors[0][k], alphas[k > 0])
 
-    def _scaled(self, index, picture, w, h, fit):
-        """Y, U, V of the source scaled to a w x h layer: cropped to cover it, or whole with bars."""
+    def _window(self, index, frame, w, h, box):
+        """The part of the source a face-following layer shows: (x, y, width, height), gliding to the faces."""
+        fw, fh = frame.width, frame.height
+        target = face_window(fw, fh, w / h, box)
+        goal, now = self.windows.get(index) or (target, target)
+        if any(abs(a - b) > 0.04 * goal[2] for a, b in zip(target, goal)):  # smaller moves are the detector's jitter
+            goal = target
+        now = tuple(n + (g - n) * 0.1 for n, g in zip(now, goal))  # a tenth of the way each frame
+        self.windows[index] = goal, now
+        ww = max(2, even(min(now[2], fw)))
+        wh = max(2, even(min(ww * h / w, fh)))  # capped by the picture's height: _scaled then adds bars
+        return even(min(max(now[0] - ww / 2, 0), fw - ww)), even(min(max(now[1] - wh / 2, 0), fh - wh)), ww, wh
+
+    def _scaled(self, index, picture, w, h, fit, box=None):
+        """Y, U, V of the source scaled to a w x h layer: cropped to cover it, whole with bars, or on the faces."""
         frame, native = picture
+        window = self._window(index, frame, w, h, box) if fit == "faces" else None
         cached = self.scaled.get(index)
-        if cached and cached[0] is frame and cached[1] == (w, h, fit):
+        if cached and cached[0] is frame and cached[1] == (w, h, fit, window):
             return cached[2]
+        if window:
+            x, y, ww, wh = window
+            pixels = np.concatenate([p[y // k : (y + wh) // k, x // k : (x + ww) // k].ravel()
+                                     for p, k in zip(planes(native, frame.width, frame.height), (1, 2, 2))])
+            th = min(h, even(w * wh / ww))  # shorter than the layer when the window had to go wider than "fill"
+            if (ww, wh) != (w, th):
+                part = av.VideoFrame.from_ndarray(pixels.reshape(wh * 3 // 2, ww), "yuv420p")
+                scaler = self.scalers.setdefault(index, VideoReformatter())
+                pixels = scaler.reformat(part, w, th, "yuv420p").to_ndarray().reshape(-1)
+            result = planes(pixels, w, th)
+            if th < h:
+                bars = np.zeros(w * h * 3 // 2, np.uint8)
+                bars[w * h :] = 128
+                top = even((h - th) / 2)
+                for d, p, k in zip(planes(bars, w, h), result, (1, 2, 2)):
+                    d[top // k : (top + th) // k] = p
+                result = planes(bars, w, h)
+            self.scaled[index] = frame, (w, h, fit, window), result
+            return result
         scale = (max if fit == "fill" else min)(w / frame.width, h / frame.height)
         sw, sh = max(2, even(round(frame.width * scale))), max(2, even(round(frame.height * scale)))
         if fit == "fill":
@@ -228,7 +284,7 @@ class Compositor:
             result = planes(bars, w, h)
             for d, p, k in zip(result, source, (1, 2, 2)):
                 d[dy // k : (dy + ch) // k, dx // k : (dx + cw) // k] = p[sy // k : (sy + ch) // k, sx // k : (sx + cw) // k]
-        self.scaled[index] = frame, (w, h, fit), result
+        self.scaled[index] = frame, (w, h, fit, window), result
         return result
 
 
@@ -244,7 +300,7 @@ def clean_layers(raw):
             "source": int(item["source"]),
             "x": round(min(max(float(item["x"]), 0), 1 - w), 4), "y": round(min(max(float(item["y"]), 0), 1 - h), 4),
             "w": round(w, 4), "h": round(h, 4),
-            "fit": "fit" if item.get("fit") == "fit" else "fill",
+            "fit": item.get("fit") if item.get("fit") in FITS else "fill",
             "shape": item.get("shape") if item.get("shape") in SHAPES else "rect",
             "style": item.get("style") if item.get("style") in STYLES else "none",
             "color": color,
@@ -264,6 +320,11 @@ def _selfcheck():
     assert y[92, 162] == 0, "corner of the layer's box is outside the circle: canvas shows through"
     assert v[90, 80] > 200, "red ring on the shape's left edge"
     assert y[10, 10] == EMPTY[0], "a layer whose source is missing is a grey box"
+    assert face_window(1920, 1080, 16 / 9, None) == (960, 540, 1920), "no face: the whole picture"
+    one = face_window(1920, 1080, 16 / 9, (0.45, 0.4, 0.55, 0.6))
+    assert 640 <= one[2] < 1920 and abs(one[0] - 960) < 1, "one face: zoomed in, centred on it"
+    assert face_window(1920, 1080, 16 / 9, (0.1, 0.4, 0.9, 0.6))[2] == 1920, "faces far apart: pulled back to hold both"
+    assert face_window(1920, 1080, 9 / 16, (0.1, 0.4, 0.9, 0.6))[2] > 1080 * 9 / 16, "vertical layer: wider than fill"
     dark, bright = np.zeros(8 * 4 * 3 // 2, np.uint8), np.full(8 * 4 * 3 // 2, 200, np.uint8)
     assert 90 < planes(transition("fade", dark, bright, 0.5, 8, 4), 8, 4)[0][0, 0] < 110, "half-way through a fade"
     half = planes(transition("wipe", dark, bright, 0.5, 8, 4), 8, 4)[0]

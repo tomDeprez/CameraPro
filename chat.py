@@ -39,6 +39,46 @@ assert parse_twitch(":bob!bob@bob.tmi.twitch.tv PRIVMSG #chan :yo") == ("bob", "
 assert parse_twitch(":tmi.twitch.tv 001 justinfan1 :Welcome, GLHF!") is None
 
 
+def twitch_event(line):
+    """(kind, name, detail) of an IRC line announcing a subscription, a gift, a raid or a cheer; else None.
+
+    Follows are not announced in Twitch's chat: they need a signed-in connection this does not have.
+    """
+    if not line.startswith("@"):
+        return None
+    tags, _, rest = line[1:].partition(" ")
+    parts = rest.split(" ", 3)
+    tag = dict(item.partition("=")[::2] for item in tags.split(";"))
+    name = tag.get("display-name") or tag.get("login") or "?"
+    if len(parts) > 1 and parts[1] == "PRIVMSG" and tag.get("bits", "").isdigit():
+        return "bits", name, f"{tag['bits']} bits"
+    if len(parts) < 2 or parts[1] != "USERNOTICE":
+        return None
+    kind = tag.get("msg-id")
+    if kind in ("sub", "resub"):
+        months = tag.get("msg-param-cumulative-months", "")
+        return "sub", name, f"{months} mois" if months.isdigit() and int(months) > 1 else ""
+    if kind in ("submysterygift", "anonsubmysterygift"):
+        return "gift", name, f"{tag.get('msg-param-mass-gift-count', '?')} abonnements"
+    # each gift of a batch is also announced on its own: the batch's line above already covers them
+    if kind in ("subgift", "anonsubgift") and "msg-param-community-gift-id" not in tag:
+        return "gift", name, f"pour {tag.get('msg-param-recipient-display-name') or 'un viewer'}"
+    if kind == "raid":
+        return "raid", tag.get("msg-param-displayName") or name, f"{tag.get('msg-param-viewerCount', '?')} viewers"
+    return None
+
+
+_host = ":tmi.twitch.tv USERNOTICE #chan"
+assert twitch_event(f"@display-name=Bob;msg-id=resub;msg-param-cumulative-months=3 {_host} :gg") == ("sub", "Bob", "3 mois")
+assert twitch_event(f"@display-name=Bob;msg-id=sub;msg-param-cumulative-months=1 {_host}") == ("sub", "Bob", "")
+assert twitch_event(f"@login=ann;msg-id=submysterygift;msg-param-mass-gift-count=5 {_host}") == ("gift", "ann", "5 abonnements")
+assert twitch_event(f"@login=ann;msg-id=subgift;msg-param-community-gift-id=9;msg-param-recipient-display-name=Zed {_host}") is None
+assert twitch_event(f"@login=ann;msg-id=subgift;msg-param-recipient-display-name=Zed {_host}") == ("gift", "ann", "pour Zed")
+assert twitch_event(f"@msg-id=raid;msg-param-displayName=Raider;msg-param-viewerCount=42 {_host}") == ("raid", "Raider", "42 viewers")
+assert twitch_event("@bits=100;display-name=Bob :bob!bob@bob.tmi.twitch.tv PRIVMSG #chan :cheer100") == ("bits", "Bob", "100 bits")
+assert twitch_event("@display-name=Bob :bob!bob@bob.tmi.twitch.tv PRIVMSG #chan :salut") is None
+
+
 async def twitch_listen(chat, session, channel):
     async with session.ws_connect("wss://irc-ws.chat.twitch.tv:443", heartbeat=30) as ws:
         # "justinfan" + digits is Twitch's anonymous, read-only login
@@ -52,6 +92,8 @@ async def twitch_listen(chat, session, channel):
                     await ws.send_str("PONG :tmi.twitch.tv")
                 elif parsed := parse_twitch(line):
                     chat.add("Twitch", *parsed)
+                if event := twitch_event(line):
+                    chat.event("Twitch", *event)
 
 
 async def twitch_viewers(session, channel):
@@ -71,19 +113,37 @@ async def kick_channel(session, channel):
 
 
 async def kick_listen(chat, session, channel):
-    room = (await kick_channel(session, channel))["chatroom"]["id"]
+    info = await kick_channel(session, channel)
+    room, followers = info["chatroom"]["id"], None
     async with session.ws_connect(KICK_PUSHER, heartbeat=30) as ws:
-        await ws.send_json({"event": "pusher:subscribe", "data": {"auth": "", "channel": f"chatrooms.{room}.v2"}})
+        for name in (f"chatrooms.{room}.v2", f"channel.{info['id']}"):  # the chat, and the channel's own events
+            await ws.send_json({"event": "pusher:subscribe", "data": {"auth": "", "channel": name}})
         async for message in ws:
             if message.type != aiohttp.WSMsgType.TEXT:
                 continue
             event = json.loads(message.data)
-            if event.get("event") == "pusher:ping":
+            name = str(event.get("event", ""))
+            data = json.loads(event["data"]) if isinstance(event.get("data"), str) else {}
+            if name == "pusher:ping":
                 await ws.send_json({"event": "pusher:pong", "data": {}})
-            elif str(event.get("event", "")).endswith("ChatMessageEvent"):
-                data = json.loads(event["data"])
+            elif name.endswith("ChatMessageEvent"):
                 text = re.sub(r"\[emote:\d+:([^\]]*)\]", r"\1", data["content"])  # emotes by name
                 chat.add("Kick", data["sender"]["username"], text)
+            # shortcut: the four events below are named from Kick's web page and were never seen
+            # live here; if alerts stay silent on Kick, log `name` and correct them.
+            elif name.endswith("SubscriptionEvent"):
+                months = data.get("months")
+                chat.event("Kick", "sub", data.get("username", "?"), f"{months} mois" if months and months > 1 else "")
+            elif name.endswith("GiftedSubscriptionsEvent"):
+                chat.event("Kick", "gift", data.get("gifter_username", "?"),
+                           f"{len(data.get('gifted_usernames', []))} abonnements")
+            elif name.endswith("StreamHostEvent"):
+                chat.event("Kick", "raid", data.get("host_username", "?"), f"{data.get('number_viewers', '?')} viewers")
+            elif name.endswith("FollowersUpdated"):  # Kick only says how many followers there are now
+                count = data.get("followersCount")
+                if isinstance(count, int) and followers is not None and count > followers:
+                    chat.event("Kick", "follow", "Nouveau follower", f"{count} au total")
+                followers = count if isinstance(count, int) else followers
 
 
 async def kick_viewers(session, channel):
@@ -101,6 +161,11 @@ PLATFORMS = {
 class Chat:
     def __init__(self):
         self.messages, self.count, self.sources, self.session = deque(maxlen=500), 0, {}, None
+        self.on_event = None  # on_event(platform, kind, name, detail): a subscription, a gift, a raid...
+
+    def event(self, platform, kind, name, detail=""):
+        if self.on_event:
+            self.on_event(platform, kind, name, detail)
 
     def add(self, platform, user, text):
         self.count += 1

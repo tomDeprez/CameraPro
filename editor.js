@@ -548,7 +548,8 @@ setInterval(() => {
     const ratio = Math.min(window.devicePixelRatio || 1, 2);
     canvas.width = w * ratio;
     canvas.height = h * ratio;
-    const scale = (canvas.dataset.fit === 'fill' ? Math.max : Math.min)(canvas.width / thumb.bitmap.width, canvas.height / thumb.bitmap.height);
+    // "faces" is drawn like "fill" here: the moving zoom only shows on the monitor above
+    const scale = (canvas.dataset.fit === 'fit' ? Math.min : Math.max)(canvas.width / thumb.bitmap.width, canvas.height / thumb.bitmap.height);
     const dw = thumb.bitmap.width * scale, dh = thumb.bitmap.height * scale;
     const context = canvas.getContext('2d');
     context.fillStyle = '#000';
