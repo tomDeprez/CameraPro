@@ -1,0 +1,600 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CameraPro</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;700&family=Unbounded:wght@500;700;900&display=swap" rel="stylesheet">
+<style>
+  /* A night broadcast: the picture is the only light source and everything else is glass lit by it. */
+  :root {
+    --void: #07060d; --glass: rgba(255, 255, 255, .055); --edge: rgba(255, 255, 255, .11); --edge-strong: rgba(255, 255, 255, .22);
+    --text: #f3f1fb; --soft: #a7a3bd; --violet: #7c5cff; --pink: #ff3d8b; --cyan: #3de1ff;
+    --good: #a8ff3c; --medium: #ffb23d; --bad: #ff4057;
+    --display: Unbounded, Bahnschrift, "Segoe UI", sans-serif; --body: Manrope, "Segoe UI Variable", "Segoe UI", sans-serif;
+    --hot: linear-gradient(100deg, var(--violet), var(--pink) 60%, #ff8a3d);
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--void); }
+  body { margin: 0; min-height: 100vh; color: var(--text); font: 500 15px/1.5 var(--body); font-variant-numeric: tabular-nums; overflow-x: hidden; }
+  h1, h2, h3, p, ul { margin: 0; padding: 0; }
+  ul { list-style: none; }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  [hidden] { display: none !important; }
+  :focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
+
+  .aurora { position: fixed; inset: 0; z-index: -1; overflow: hidden; }
+  .aurora i { position: absolute; width: 58vmax; height: 58vmax; border-radius: 50%; filter: blur(110px); opacity: .34; animation: drift 34s ease-in-out infinite alternate; }
+  .aurora i:nth-child(1) { background: var(--violet); left: -18vmax; top: -24vmax; }
+  .aurora i:nth-child(2) { background: var(--pink); right: -24vmax; top: 22vmax; opacity: .2; animation-duration: 46s; animation-direction: alternate-reverse; }
+  .aurora i:nth-child(3) { background: var(--cyan); left: 24vmax; bottom: -42vmax; opacity: .16; animation-duration: 58s; }
+  @keyframes drift { to { transform: translate3d(9vmax, 6vmax, 0) scale(1.18); } }
+
+  .app { max-width: 1640px; margin: 0 auto; padding: 22px 28px 48px; }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 28px; margin-bottom: 22px; }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .lens { width: 34px; height: 34px; border-radius: 50%; background: radial-gradient(circle at 34% 30%, #fff 0 7%, transparent 8%), radial-gradient(circle, var(--void) 0 32%, transparent 33%), var(--hot); box-shadow: 0 0 24px rgba(255, 61, 139, .55); }
+  h1 { font: 900 22px/1 var(--display); letter-spacing: -.02em; }
+  h2 { font: 700 15px/1.2 var(--display); letter-spacing: -.01em; margin-bottom: 14px; }
+  h3 { font: 700 19px/1 var(--display); letter-spacing: -.02em; }
+
+  .checks { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+  .check { display: flex; align-items: center; gap: 8px; padding: 6px 13px 6px 10px; border-radius: 99px; background: var(--glass); border: 1px solid var(--edge); font-size: 13px; color: var(--soft); }
+  .check b { color: var(--text); font-weight: 700; }
+  .lamp { flex: none; width: 9px; height: 9px; border-radius: 50%; background: #56536a; }
+  .lamp.good { background: var(--good); box-shadow: 0 0 10px var(--good); }
+  .lamp.medium { background: var(--medium); box-shadow: 0 0 10px var(--medium); }
+  .lamp.bad { background: var(--bad); box-shadow: 0 0 10px var(--bad); }
+
+  .cta { border: 0; border-radius: 14px; padding: 0 22px; height: 46px; background: var(--hot); color: #fff; font: 700 13px/1 var(--display); box-shadow: 0 8px 28px -8px var(--pink); transition: transform .15s, box-shadow .15s, filter .15s; }
+  .cta:hover { transform: translateY(-1px); filter: brightness(1.1); box-shadow: 0 12px 34px -8px var(--pink); }
+  .cta:active { transform: translateY(1px); }
+  .cta.stop { background: var(--bad); box-shadow: 0 8px 28px -10px var(--bad); }
+  .ghost { border: 1px solid var(--edge); background: var(--glass); border-radius: 10px; padding: 6px 12px; font-size: 13px; color: var(--soft); transition: border-color .15s, color .15s; }
+  .ghost:hover { border-color: var(--edge-strong); color: var(--text); }
+
+  #notice { position: fixed; left: 50%; top: 18px; transform: translateX(-50%); z-index: 20; max-width: min(70ch, 92vw); padding: 12px 18px; border-radius: 14px; background: #1b0d16; border: 1px solid var(--bad); box-shadow: 0 18px 50px -12px var(--bad); }
+
+  .grid { display: grid; gap: 22px; grid-template-columns: minmax(0, 1fr) 380px; grid-template-areas: "stage chat" "streams streams" "setup setup"; }
+  .panel { background: var(--glass); border: 1px solid var(--edge); border-radius: 22px; backdrop-filter: blur(22px) saturate(1.3); }
+
+  .stage { grid-area: stage; min-width: 0; }
+  .monitor { position: relative; }
+  #glow { position: absolute; left: -5%; top: -6%; width: 110%; height: 112%; filter: blur(64px) saturate(1.9); opacity: .6; pointer-events: none; }
+  .screen { position: relative; border-radius: 22px; overflow: hidden; background: #000; border: 1px solid var(--edge-strong); box-shadow: 0 30px 80px -30px #000; transition: box-shadow .4s, border-color .4s; }
+  .screen.onair { border-color: var(--bad); box-shadow: 0 0 0 1px var(--bad), 0 0 60px -6px rgba(255, 64, 87, .7); }
+  .screen img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; }
+  .hud { position: absolute; left: 16px; right: 34px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; pointer-events: none; }
+  .hud.top { top: 16px; } .hud.bottom { bottom: 16px; }
+  .chip { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 99px; background: rgba(7, 6, 13, .62); backdrop-filter: blur(14px); border: 1px solid var(--edge); font-size: 13px; }
+  .chip.live { background: var(--bad); border-color: transparent; font: 700 11px/1.4 var(--display); }
+  .chip.live::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #fff; animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .25; } }
+  .chip strong { font: 700 12px/1.4 var(--display); }
+  .vu { position: absolute; right: 12px; top: 16px; bottom: 16px; width: 8px; border-radius: 99px; background: rgba(7, 6, 13, .62); overflow: hidden; display: flex; align-items: flex-end; }
+  .vu i { display: block; width: 100%; height: 0; border-radius: 99px; background: linear-gradient(0deg, var(--good), var(--medium) 78%, var(--bad)); background-size: 100% 400px; background-position: bottom; transition: height .3s ease-out; }
+
+  .cams { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 18px; }
+  .cam { position: relative; flex: 1 1 210px; max-width: 300px; border-radius: 18px; background: var(--glass); border: 1px solid var(--edge); transition: border-color .2s, box-shadow .2s, transform .15s; }
+  .cam:hover { border-color: var(--edge-strong); transform: translateY(-2px); }
+  .cam.live { border-color: transparent; background: linear-gradient(#17101d, #17101d) padding-box, var(--hot) border-box; box-shadow: 0 14px 40px -18px var(--pink); }
+  .cam .take { display: block; width: 100%; text-align: left; background: none; border: 0; border-radius: 18px; padding: 14px 16px 46px; }
+  .cam .name { display: flex; align-items: center; gap: 9px; font: 700 15px/1.2 var(--display); }
+  .cam .what { display: block; margin-top: 6px; color: var(--soft); font-size: 13px; min-height: 40px; }
+  .cam.live .what { color: var(--text); }
+  .cam .tools { position: absolute; left: 14px; bottom: 12px; display: flex; gap: 8px; }
+  .cam.add { flex: 0 0 auto; display: grid; place-items: center; border-style: dashed; background: none; color: var(--soft); padding: 0 26px; min-height: 112px; font: inherit; }
+  .cam.add:hover { color: var(--text); }
+
+  .chat { grid-area: chat; display: flex; flex-direction: column; min-height: 480px; max-height: 78vh; overflow: hidden; }
+  .chat header { padding: 20px 20px 16px; border-bottom: 1px solid var(--edge); }
+  .total { font: 900 44px/1 var(--display); letter-spacing: -.04em; background: var(--hot); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .total-label { color: var(--soft); font-size: 13px; margin: 4px 0 12px; }
+  .audience { display: flex; flex-wrap: wrap; gap: 8px; }
+  .source { display: inline-flex; align-items: baseline; gap: 7px; padding: 5px 11px; border-radius: 99px; border: 1px solid var(--edge); font-size: 13px; color: var(--soft); }
+  .source b { color: var(--brand); font-weight: 700; }
+  .source strong { color: var(--text); }
+  #messages { flex: 1; overflow-y: auto; padding: 14px 16px 18px; display: flex; flex-direction: column; gap: 7px; scrollbar-width: thin; scrollbar-color: var(--edge-strong) transparent; }
+  #messages li { padding: 7px 11px; border-radius: 11px; background: rgba(255, 255, 255, .04); border-left: 3px solid var(--brand); overflow-wrap: anywhere; animation: arrive .25s ease-out; }
+  @keyframes arrive { from { opacity: 0; transform: translateY(8px); } }
+  #messages .who { color: var(--brand); font-weight: 700; margin-right: 7px; }
+  #messages .empty { margin: auto 0; background: none; border: 0; color: var(--soft); animation: none; }
+
+  .streams { grid-area: streams; }
+  .strips { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 18px; }
+  .strip { position: relative; padding: 20px; overflow: hidden; display: flex; flex-direction: column; gap: 14px; }
+  .strip::before { content: ""; position: absolute; inset: 0; background: radial-gradient(120% 90% at 0 0, color-mix(in srgb, var(--brand) 26%, transparent), transparent 62%); pointer-events: none; }
+  .strip > * { position: relative; }
+  .strip.live { border-color: var(--brand); box-shadow: 0 18px 50px -24px var(--brand); }
+  .strip header { display: flex; align-items: center; gap: 12px; }
+  .mark { width: 38px; height: 38px; border-radius: 12px; display: grid; place-items: center; background: var(--brand); color: #07060d; font: 900 17px/1 var(--display); }
+  .pill { margin-left: auto; display: inline-flex; align-items: center; gap: 7px; padding: 5px 12px; border-radius: 99px; border: 1px solid var(--edge); font-size: 13px; color: var(--soft); }
+  .pill.live { background: var(--bad); border-color: transparent; color: #fff; font-weight: 700; }
+  .pill.error { border-color: var(--bad); color: var(--bad); }
+  .format { display: flex; align-items: center; gap: 14px; min-height: 52px; }
+  .glyph { flex: none; border: 2px solid var(--brand); border-radius: 5px; background: color-mix(in srgb, var(--brand) 22%, transparent); }
+  .format .dims { font: 700 14px/1.3 var(--display); }
+  .format .more { color: var(--soft); font-size: 13px; }
+  .strip-stats { min-height: 24px; display: flex; gap: 9px; align-items: center; color: var(--soft); font-size: 14px; overflow-wrap: anywhere; }
+  .strip-stats strong { color: var(--text); }
+  .actions { display: flex; gap: 10px; align-items: center; }
+  .actions .cta { flex: 1; }
+  details summary { list-style: none; display: inline-block; cursor: pointer; }
+  details summary::-webkit-details-marker { display: none; }
+  .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 14px; }
+  label { display: grid; gap: 5px; font-size: 12px; color: var(--soft); }
+  label.wide { grid-column: 1 / -1; }
+  input, select { width: 100%; min-width: 0; height: 40px; padding: 0 12px; border-radius: 11px; border: 1px solid var(--edge); background: rgba(7, 6, 13, .55); color: var(--text); font-size: 14px; transition: border-color .15s; }
+  input:hover, select:hover { border-color: var(--edge-strong); }
+  input:disabled, select:disabled { opacity: .5; }
+  select option { background: #15131f; }
+
+  .setup { grid-area: setup; display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px; }
+  .setup > div { padding: 20px; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .caption { font-size: 12px; color: var(--soft); margin: 14px 0 6px; }
+  .levels { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; padding: 5px; border-radius: 14px; background: rgba(7, 6, 13, .55); border: 1px solid var(--edge); }
+  .levels label { display: block; font-size: 14px; }
+  .levels input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  .levels span { display: block; text-align: center; padding: 8px 4px; border-radius: 10px; color: var(--soft); cursor: pointer; transition: background .15s, color .15s; }
+  .levels input:checked + span { background: var(--hot); color: #fff; font-weight: 700; }
+  .levels input:focus-visible + span { outline: 2px solid var(--cyan); outline-offset: 2px; }
+  .hint { color: var(--soft); font-size: 13px; max-width: 64ch; margin-top: 10px; }
+
+  dialog { border: 1px solid var(--edge-strong); border-radius: 24px; background: #12101b; color: var(--text); padding: 28px; width: min(420px, 92vw); text-align: center; box-shadow: 0 40px 120px -20px #000; }
+  dialog::backdrop { background: rgba(7, 6, 13, .7); backdrop-filter: blur(6px); }
+  dialog img { width: 240px; height: 240px; border-radius: 18px; background: #fff; padding: 8px; margin: 16px auto; display: block; }
+  dialog code { display: block; font: 700 15px/1.4 Consolas, monospace; overflow-wrap: anywhere; margin-bottom: 18px; color: var(--cyan); }
+  dialog .actions { justify-content: center; }
+
+  @media (max-width: 1080px) {
+    .grid { grid-template-columns: minmax(0, 1fr); grid-template-areas: "stage" "chat" "streams" "setup"; }
+    .chat { max-height: 460px; }
+    .app { padding: 16px; }
+    .checks { margin-left: 0; }
+  }
+  @media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
+<div class="app">
+  <header class="bar">
+    <div class="brand"><span class="lens" aria-hidden="true"></span><h1>CameraPro</h1></div>
+    <ul class="checks" id="checks" aria-label="Vérifications"></ul>
+    <button class="cta" id="master" type="button">Lancer tous les lives</button>
+  </header>
+  <p id="notice" role="alert" hidden></p>
+
+  <main class="grid">
+    <section class="stage" aria-label="Image en sortie">
+      <div class="monitor">
+        <canvas id="glow" width="32" height="18" aria-hidden="true"></canvas>
+        <div class="screen" id="screen">
+          <img id="monitor" src="/preview" alt="Image envoyée à la caméra virtuelle et aux lives">
+          <div class="hud top" id="hud-top"></div>
+          <div class="hud bottom" id="hud-bottom"></div>
+          <div class="vu" role="meter" aria-label="Niveau du micro" aria-valuemin="0" aria-valuemax="100" id="meter"><i></i></div>
+        </div>
+      </div>
+      <ul class="cams" id="cams" aria-label="Caméras"></ul>
+    </section>
+
+    <aside class="chat panel" aria-label="Chat et spectateurs">
+      <header>
+        <p class="total" id="total">0</p>
+        <p class="total-label" id="total-label">spectateurs en ce moment</p>
+        <p class="audience" id="audience"></p>
+      </header>
+      <ul id="messages" aria-live="polite"></ul>
+    </aside>
+
+    <section class="streams">
+      <h2>Lives</h2>
+      <div class="strips" id="strips"></div>
+    </section>
+
+    <section class="setup">
+      <div class="panel">
+        <h2>Sortie</h2>
+        <div class="row">
+          <label>Définition
+            <select id="size">
+              <option value="1280x720">1280 × 720</option>
+              <option value="1920x1080">1920 × 1080</option>
+              <option value="2560x1440">2560 × 1440</option>
+              <option value="3840x2160">3840 × 2160 (4K)</option>
+              <option value="1080x1920">1080 × 1920 (vertical)</option>
+              <option value="720x1280">720 × 1280 (vertical)</option>
+            </select>
+          </label>
+          <label>Images par seconde
+            <select id="fps"><option>30</option><option>60</option></select>
+          </label>
+        </div>
+        <p class="hint" id="output-hint"></p>
+      </div>
+      <div class="panel">
+        <h2>Son du téléphone</h2>
+        <label>Jouer le micro du téléphone sur
+          <select id="audio"></select>
+        </label>
+        <p class="hint" id="audio-hint"></p>
+      </div>
+    </section>
+  </main>
+</div>
+
+<dialog id="link" aria-labelledby="link-title">
+  <h3 id="link-title"></h3>
+  <div class="fields" id="source-fields" style="text-align:left">
+    <label class="wide">Type de source
+      <select name="kind">
+        <option value="camera">Téléphone (caméra et micro)</option>
+        <option value="screen">Ordinateur (écran ou jeu, avec son)</option>
+      </select>
+    </label>
+    <label>Définition
+      <select name="size">
+        <option value="1280x720">1280 × 720</option>
+        <option value="1920x1080">1920 × 1080</option>
+        <option value="2560x1440">2560 × 1440</option>
+        <option value="3840x2160">3840 × 2160 (4K)</option>
+      </select>
+    </label>
+    <label>Images par seconde
+      <select name="fps"><option>30</option><option>60</option></select>
+    </label>
+    <label class="wide">Qualité envoyée
+      <select name="quality">
+        <option value="eco">Éco</option>
+        <option value="standard">Standard</option>
+        <option value="high">Haute</option>
+        <option value="max">Max</option>
+      </select>
+    </label>
+  </div>
+  <p class="hint" id="source-rate" style="margin:10px 0 0;text-align:left"></p>
+  <img id="link-qr" alt="QR code du lien de la source">
+  <p class="hint" id="link-hint" style="margin:0 auto 8px"></p>
+  <code id="link-url"></code>
+  <div class="actions">
+    <button class="ghost" id="link-copy" type="button">Copier le lien</button>
+    <button class="ghost" id="link-close" type="button">Fermer</button>
+  </div>
+</dialog>
+
+<script>
+const BRANDS = { Twitch: '#a970ff', Kick: '#53fc18', TikTok: '#ff2c55' };
+const HEALTH = { good: 'Bon', medium: 'Moyen', bad: 'Mauvais' };
+const STATES = { idle: 'Arrêté', starting: 'Connexion…', live: 'En direct', error: 'Erreur', stopped: 'Arrêté' };
+const $ = id => document.getElementById(id);
+const el = (tag, className, text) => {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+};
+const button = (className, text, action) => {
+  const node = el('button', className, text);
+  node.type = 'button';
+  node.onclick = action;
+  return node;
+};
+const count = n => n.toLocaleString('fr-FR');
+const busy = x => x.state === 'live' || x.state === 'starting';
+let state = null, lastMessage = 0, noticeTimer = 0;
+
+function notify(text) {
+  $('notice').textContent = text;
+  $('notice').hidden = false;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => { $('notice').hidden = true; }, 7000);
+}
+
+async function call(method, path, body) {
+  try {
+    const response = await fetch(path, {
+      method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body && JSON.stringify(body),
+    });
+    if (!response.ok) { notify(await response.text()); return; }
+    render(await response.json());
+  } catch (error) {
+    notify('CameraPro ne répond plus : relancez start.bat.');
+  }
+}
+
+// Leave alone the field the user is typing in.
+const sync = (field, value) => { if (document.activeElement !== field && field.value !== String(value)) field.value = value; };
+const lamp = level => el('span', 'lamp ' + (level || ''));
+
+function renderChecks(s) {
+  const live = s.cameras.find(c => c.live);
+  const on = live && live.connected;
+  const running = s.streams.filter(busy);
+  const failed = s.streams.filter(x => x.state === 'error');
+  const worst = ['bad', 'medium', 'good'].find(level => running.some(x => (x.state === 'live' ? x.health : 'medium') === level));
+  const rows = [
+    ['Caméra virtuelle', 'good', 'prête'],
+    ['Source', on ? 'good' : 'bad', on ? sourceName(live).toLowerCase() : 'aucune en direct'],
+    ['Flux', on ? live.health : '', on ? HEALTH[live.health].toLowerCase() : 'en attente'],
+    ['Son', on && live.mic ? 'good' : '', on && live.mic ? 'reçu' : 'coupé'],
+    ['Lives', failed.length ? 'bad' : worst || '',
+      failed.length ? `erreur ${failed.map(x => x.name).join(', ')}` : running.length ? `${running.length} en cours` : 'aucun'],
+  ];
+  $('checks').replaceChildren(...rows.map(([name, level, text]) => {
+    const item = el('li', 'check');
+    item.append(lamp(level), el('b', '', name), el('span', '', text));
+    return item;
+  }));
+  const master = $('master');
+  master.classList.toggle('stop', running.length > 0);
+  master.textContent = running.length ? 'Arrêter tous les lives' : 'Lancer tous les lives';
+}
+
+function chip(...parts) {
+  const node = el('span', 'chip');
+  node.append(...parts);
+  return node;
+}
+
+function renderMonitor(s) {
+  const live = s.cameras.find(c => c.live && c.connected);
+  const onair = s.streams.some(x => x.state === 'live');
+  $('screen').classList.toggle('onair', onair);
+  const top = [];
+  if (onair) top.push(el('span', 'chip live', 'En direct'));
+  if (live) top.push(chip(lamp(live.health), el('strong', '', HEALTH[live.health])));
+  $('hud-top').replaceChildren(...top);
+  $('hud-bottom').replaceChildren(...(live && s.source
+    ? [chip(`${s.source[0]} × ${s.source[1]}`), chip(`${live.sent_fps} images/s`), chip(`${live.mbit} Mbit/s`),
+       ...(live.dropped ? [chip(`${live.dropped} images perdues`)] : [])]
+    : [chip('Aucune image : ouvrez le lien d\'une source sur un téléphone ou un autre ordinateur')]));
+  $('monitor').style.aspectRatio = `${s.settings.width} / ${s.settings.height}`;
+  const percent = Math.round(Math.min(1, s.audio.level * 1.15) * 100);
+  $('meter').firstElementChild.style.height = percent + '%';
+  $('meter').setAttribute('aria-valuenow', percent);
+}
+
+const FACTORS = { eco: 0.1, standard: 0.2, high: 0.3, max: 0.5 };
+const sourceName = c => `${c.kind === 'screen' ? 'Écran' : 'Caméra'} ${c.id}`;
+const sourceField = name => $('source-fields').querySelector(`[name=${name}]`);
+let shown = 0;  // id of the source whose settings dialog is open
+
+function renderSource(s) {
+  const c = s.cameras.find(camera => camera.id === shown);
+  if (!c) { if ($('link').open) $('link').close(); return; }
+  $('link-title').textContent = sourceName(c);
+  sync(sourceField('kind'), c.kind);
+  sync(sourceField('size'), `${c.width}x${c.height}`);
+  sync(sourceField('fps'), c.fps);
+  sync(sourceField('quality'), c.quality);
+  const mbit = Math.min(80, c.width * c.height * c.fps * FACTORS[c.quality] / 1e6);
+  $('source-rate').textContent = `Cette source envoie environ ${mbit.toFixed(0)} Mbit/s. Si son flux passe à Moyen ou Mauvais, baissez la qualité d'un cran.`;
+  $('link-hint').textContent = c.kind === 'screen'
+    ? 'Ouvrez ce lien dans Chrome ou Edge sur l\'autre ordinateur (même réseau), puis cliquez sur « Partager mon écran ».'
+    : 'Scannez avec le téléphone, sur le même Wi-Fi.';
+  $('link-url').textContent = c.url;
+  $('link-copy').onclick = () => navigator.clipboard.writeText(c.url).then(() => { $('link-copy').textContent = 'Lien copié'; });
+}
+
+function showSource(id) {
+  shown = id;
+  $('link-qr').src = `/qr/${id}.svg`;
+  $('link-copy').textContent = 'Copier le lien';
+  renderSource(state);
+  $('link').showModal();
+}
+
+function renderCameras(s) {
+  const list = $('cams');
+  const ids = s.cameras.map(c => c.id).join();
+  if (list.dataset.ids !== ids) {
+    list.dataset.ids = ids;
+    list.replaceChildren(...s.cameras.map(c => {
+      const item = el('li', 'cam');
+      item.dataset.id = c.id;
+      const take = button('take', undefined, () => call('POST', `/api/cameras/${c.id}/live`));
+      const name = el('span', 'name');
+      name.append(lamp(), el('span', 'label'));
+      take.append(name, el('span', 'what'));
+      const tools = el('div', 'tools');
+      tools.append(button('ghost', 'Réglages et lien', () => showSource(c.id)),
+                   button('ghost', 'Retirer', () => call('DELETE', `/api/cameras/${c.id}`)));
+      item.append(take, tools);
+      return item;
+    }));
+    const last = el('li');
+    last.style.display = 'contents';
+    last.append(button('cam add', 'Ajouter une source', () => call('POST', '/api/cameras')));
+    list.append(last);
+  }
+  for (const c of s.cameras) {
+    const item = list.querySelector(`[data-id="${c.id}"]`);
+    item.classList.toggle('live', c.live);
+    item.querySelector('.take').setAttribute('aria-pressed', String(c.live));
+    item.querySelector('.lamp').className = 'lamp ' + (c.connected ? (c.live ? c.health : 'good') : '');
+    item.querySelector('.label').textContent = sourceName(c);
+    const format = `${c.width} × ${c.height}, ${c.fps} images/s`;
+    item.querySelector('.what').textContent = !c.connected
+      ? (c.live ? `En direct, mais aucun appareil connecté. ${format}` : `Aucun appareil connecté. ${format}`)
+      : c.live ? `En direct, ${c.sent_fps} images/s, ${c.mbit} Mbit/s${c.mic ? ', son actif' : ''}`
+      : `Prête, ${format}. Cliquez pour passer en direct`;
+  }
+}
+
+const FIELDS = [
+  ['width', 'Largeur', 'number'], ['height', 'Hauteur', 'number'], ['fps', 'Images par seconde', 'select'],
+  ['kbps', 'Débit (kbit/s)', 'number'], ['fit', 'Cadrage', 'select', 'wide'], ['url', 'Serveur (URL RTMP)', 'url', 'wide'],
+  ['key', 'Clé de stream', 'password', 'wide'], ['channel', 'Nom de la chaîne (chat et spectateurs)', 'text', 'wide'],
+];
+
+function buildStrip(x) {
+  const strip = el('article', 'strip panel');
+  strip.dataset.id = x.id;
+  strip.style.setProperty('--brand', BRANDS[x.name] || 'var(--violet)');
+  const head = el('header');
+  head.append(el('span', 'mark', x.name[0]), el('h3', '', x.name), el('span', 'pill'));
+  const format = el('div', 'format');
+  const words = el('div');
+  words.append(el('p', 'dims'), el('p', 'more'));
+  format.append(el('span', 'glyph'), words);
+  const settings = el('details');
+  settings.open = !x.url || !x.key;
+  settings.append(el('summary', 'ghost', 'Réglages'));
+  const fields = el('div', 'fields');
+  for (const [name, title, type, wide] of FIELDS) {
+    const label = el('label', wide || '', title);
+    let field;
+    if (type === 'select') {
+      field = el('select');
+      const options = name === 'fps' ? [['30', '30'], ['60', '60']]
+        : [['fill', 'Remplir l\'image (recadre les bords)'], ['fit', 'Tout afficher (bandes noires)']];
+      for (const [value, text] of options) field.append(new Option(text, value));
+    } else {
+      field = el('input');
+      field.type = type;
+      if (type === 'number') field.step = name === 'kbps' ? 100 : 2;
+      if (name === 'url') field.placeholder = 'rtmp://… ou rtmps://…';
+      if (name === 'key') field.autocomplete = 'off';
+    }
+    field.name = name;
+    field.onchange = () => call('POST', `/api/streams/${x.id}`,
+      Object.fromEntries([...strip.querySelectorAll('[name]')].map(f => [f.name, f.value])));
+    label.append(field);
+    fields.append(label);
+  }
+  settings.append(fields);
+  const actions = el('div', 'actions');
+  const go = button('cta go', undefined, () => call('POST', `/api/streams/${x.id}/${go.classList.contains('stop') ? 'stop' : 'start'}`));
+  actions.append(go);
+  strip.append(head, format, el('p', 'strip-stats'), actions, settings);
+  return strip;
+}
+
+function renderStreams(s) {
+  const strips = $('strips');
+  for (const x of s.streams) {
+    const strip = strips.querySelector(`[data-id="${x.id}"]`) || strips.appendChild(buildStrip(x));
+    strip.classList.toggle('live', x.state === 'live');
+    const pill = strip.querySelector('.pill');
+    pill.textContent = STATES[x.state];
+    pill.className = 'pill ' + (x.state === 'live' ? 'live' : x.state === 'error' ? 'error' : '');
+    const scale = 46 / Math.max(x.width, x.height);
+    const glyph = strip.querySelector('.glyph');
+    glyph.style.width = Math.round(x.width * scale) + 'px';
+    glyph.style.height = Math.round(x.height * scale) + 'px';
+    strip.querySelector('.dims').textContent = `${x.width} × ${x.height}`;
+    strip.querySelector('.more').textContent =
+      `${x.width > x.height ? 'Horizontal' : x.width < x.height ? 'Vertical' : 'Carré'}, ${x.fps} images/s, ${count(x.kbps)} kbit/s`;
+    for (const field of strip.querySelectorAll('[name]')) { sync(field, x[field.name] ?? ''); field.disabled = busy(x); }
+    const stats = strip.querySelector('.strip-stats');
+    if (x.state === 'live') {
+      stats.replaceChildren(lamp(x.health), el('strong', '', HEALTH[x.health]),
+        el('span', '', `${x.sent_fps} images/s, ${count(x.sent_kbps)} kbit/s` + (x.dropped ? `, ${x.dropped} images sautées` : '')));
+    } else if (x.state === 'error') {
+      stats.replaceChildren(lamp('bad'), el('span', '', x.error));
+    } else if (x.state === 'starting') {
+      stats.replaceChildren(lamp('medium'), el('span', '', 'Connexion au serveur…'));
+    } else {
+      stats.replaceChildren(el('span', '', x.url && x.key ? 'Prêt à diffuser.' : 'Ajoutez le serveur et la clé de stream dans Réglages.'));
+    }
+    const go = strip.querySelector('.go');
+    go.classList.toggle('stop', busy(x));
+    go.textContent = busy(x) ? 'Arrêter ce live' : `Lancer sur ${x.name}`;
+  }
+}
+
+function renderSetup(s) {
+  const locked = s.streams.some(busy);
+  sync($('size'), `${s.settings.width}x${s.settings.height}`);
+  sync($('fps'), s.settings.fps);
+  $('size').disabled = $('fps').disabled = locked;
+  $('output-hint').textContent = 'Format de la caméra virtuelle et de l\'image de base des lives. ' +
+    (locked ? 'Verrouillé pendant un live.' : 'Chaque source a ses propres réglages (type, définition, images par seconde, qualité) sur sa carte.');
+  const audio = $('audio');
+  const names = ['', ...s.audio.devices];
+  if (audio.dataset.names !== names.join('|')) {
+    audio.dataset.names = names.join('|');
+    audio.replaceChildren(...names.map(name => new Option(name || 'Aucune sortie (son coupé sur ce PC)', name)));
+  }
+  sync(audio, s.settings.audio_device);
+  $('audio-hint').textContent = s.audio.error || 'Les lives reçoivent toujours le son du téléphone en direct. ' +
+    'Pour l\'utiliser comme micro dans Teams, Discord ou Zoom, installez VB-CABLE puis choisissez ici « CABLE Input ».';
+}
+
+function renderChat(s) {
+  const counted = s.chat.sources.filter(source => source.viewers !== null);
+  $('total').textContent = count(counted.reduce((sum, source) => sum + source.viewers, 0));
+  $('total-label').textContent = counted.length > 1 ? `spectateurs sur ${counted.length} plateformes` : 'spectateurs en ce moment';
+  $('audience').replaceChildren(...s.chat.sources.map(source => {
+    const item = el('span', 'source');
+    item.style.setProperty('--brand', BRANDS[source.name]);
+    item.append(el('b', '', source.name));
+    if (source.viewers !== null) item.append(el('strong', '', count(source.viewers)));
+    else item.append(source.note);
+    return item;
+  }));
+  const list = $('messages');
+  const pinned = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
+  for (const message of s.chat.messages) {
+    if (message.n <= lastMessage) continue;
+    lastMessage = message.n;
+    list.querySelector('.empty')?.remove();
+    const item = el('li');
+    item.style.setProperty('--brand', BRANDS[message.platform]);
+    item.title = message.platform;
+    item.append(el('span', 'who', message.user), message.text);
+    list.append(item);
+  }
+  while (list.children.length > 300) list.firstElementChild.remove();
+  if (!list.children.length) list.append(el('li', 'empty', s.chat.sources.length
+    ? 'En attente des premiers messages…'
+    : 'Indiquez le nom de votre chaîne dans les réglages de chaque live : les messages de toutes les plateformes arrivent ici.'));
+  else if (list.querySelector('.empty') && s.chat.sources.length) list.querySelector('.empty').textContent = 'En attente des premiers messages…';
+  if (pinned) list.scrollTop = list.scrollHeight;
+}
+
+function render(s) {
+  state = s;
+  renderChecks(s); renderMonitor(s); renderCameras(s); renderStreams(s); renderSetup(s); renderChat(s);
+  if ($('link').open) renderSource(s);
+}
+
+$('source-fields').onchange = () => {
+  const [width, height] = sourceField('size').value.split('x').map(Number);
+  call('POST', `/api/cameras/${shown}`, { kind: sourceField('kind').value, width, height,
+    fps: Number(sourceField('fps').value), quality: sourceField('quality').value });
+};
+
+$('master').onclick = async () => {
+  const running = state.streams.filter(busy);
+  const ready = state.streams.filter(x => x.url && x.key);
+  if (!running.length && !ready.length) { notify('Aucun live configuré : ajoutez le serveur et la clé de stream d\'au moins une plateforme.'); return; }
+  for (const x of running.length ? running : ready) await call('POST', `/api/streams/${x.id}/${running.length ? 'stop' : 'start'}`);
+};
+$('link-close').onclick = () => $('link').close();
+$('size').onchange = $('fps').onchange = () => {
+  const [width, height] = $('size').value.split('x').map(Number);
+  call('POST', '/api/settings', { width, height, fps: Number($('fps').value) });
+};
+$('audio').onchange = () => call('POST', '/api/settings', { audio_device: $('audio').value });
+
+// The picture lights the room: a tiny blurred copy of the monitor glows behind it.
+const glow = $('glow').getContext('2d');
+setInterval(() => {
+  if (document.hidden || !$('monitor').naturalWidth) return;
+  try { glow.drawImage($('monitor'), 0, 0, 32, 18); } catch (error) { /* frame not decodable yet */ }
+}, 200);
+// Encoding the preview costs CPU on the PC: stop it while this tab is hidden.
+document.addEventListener('visibilitychange', () => { $('monitor').src = document.hidden ? '' : '/preview'; });
+
+const poll = () => { if (!document.hidden) call('GET', `/api/state?after=${lastMessage}`); };
+poll();
+setInterval(poll, 1000);
+</script>
+</body>
+</html>

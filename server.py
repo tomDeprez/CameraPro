@@ -1,0 +1,835 @@
+"""CameraPro: phones as cameras -> OBS Virtual Camera, plus simultaneous live streams.
+
+Phones open https://<pc>:8443/cam/<n> and send H.264 (and microphone PCM) over a
+WebSocket. The camera that is live is decoded onto the program picture, which feeds
+the virtual camera and one ffmpeg process per live destination (Twitch, Kick, ...).
+The control panel is served on http://localhost:8444, reachable from this PC only.
+"""
+import asyncio
+import contextlib
+import ctypes
+import datetime
+import functools
+import io
+import ipaddress
+import json
+import queue
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
+from pathlib import Path
+
+import av
+import numpy as np
+import pyvirtualcam
+import segno
+import sounddevice
+from aiohttp import WSMsgType, web
+from av.video.reformatter import VideoReformatter
+
+from chat import Chat
+
+HERE = Path(__file__).parent
+PHONE_PORT, PANEL_PORT = 8443, 8444
+AUDIO_RATE = 48000  # mono s16 everywhere; the phone page captures at this rate
+# shortcut: the microphone is delayed by a fixed amount to match the slower video path,
+# not by a measured one; make it a setting if lips and sound drift apart.
+AUDIO_DELAY_MS = 80
+QUALITY = {"eco": 0.1, "standard": 0.2, "high": 0.3, "max": 0.5}  # bits per pixel per frame
+SIZES = {(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160), (720, 1280), (1080, 1920)}
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+SOCKET_BUFFER = 8 << 20  # room for a whole raw picture on the local sockets feeding ffmpeg
+# A source is a phone camera or another computer's screen; each has its own capture settings.
+SOURCE = {"kind": "camera", "width": 1920, "height": 1080, "fps": 30, "quality": "high"}
+DEFAULTS = {
+    "width": 1920, "height": 1080, "fps": 30, "audio_device": "",  # the program picture
+    "cameras": [{"id": 1, **SOURCE}], "live": 1,
+    "streams": [
+        {"id": 1, "name": "Twitch", "url": "rtmp://live.twitch.tv/app", "key": "", "channel": "",
+         "width": 1920, "height": 1080, "fps": 30, "kbps": 6000, "fit": "fill"},
+        {"id": 2, "name": "Kick", "url": "", "key": "", "channel": "",
+         "width": 1920, "height": 1080, "fps": 30, "kbps": 6000, "fit": "fill"},
+        {"id": 3, "name": "TikTok", "url": "", "key": "", "channel": "",
+         "width": 1080, "height": 1920, "fps": 30, "kbps": 4500, "fit": "fill"},
+    ],
+}
+
+
+def lan_ip():
+    # UDP connect sends no packet; it only asks the OS which interface routes outward.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("192.0.2.1", 9))
+            return s.getsockname()[0]
+        except OSError:
+            return "127.0.0.1"
+
+
+def tls_context(ip):
+    """Phones only expose the camera on HTTPS, so serve a self-signed certificate."""
+    cert, key = HERE / "cert.pem", HERE / "key.pem"
+    # shortcut: certificate is never renewed (825 days), delete cert.pem to regenerate.
+    if not cert.exists():
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+        private = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "CameraPro")])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        names = [x509.DNSName("localhost")] + [
+            x509.IPAddress(ipaddress.ip_address(a)) for a in {ip, "127.0.0.1"}
+        ]
+        built = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(private.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=825))
+            .add_extension(x509.SubjectAlternativeName(names), critical=False)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            .sign(private, hashes.SHA256())
+        )
+        key.write_bytes(
+            private.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+        cert.write_bytes(built.public_bytes(serialization.Encoding.PEM))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    return context
+
+
+def planes(buf, w, h):
+    """Y, U, V views of a flat I420 buffer."""
+    y, c = w * h, w * h // 4
+    return (
+        buf[:y].reshape(h, w),
+        buf[y : y + c].reshape(h // 2, w // 2),
+        buf[y + c :].reshape(h // 2, w // 2),
+    )
+
+
+def compose(frame, dw, dh, scaler):
+    """Flat I420 picture of dw x dh showing `frame` whole, centred, with black bars where needed."""
+    scale = min(dw / frame.width, dh / frame.height)
+    w = max(2, round(frame.width * scale) // 2 * 2)
+    h = max(2, round(frame.height * scale) // 2 * 2)
+    image = scaler.reformat(frame, w, h, "yuv420p").to_ndarray().reshape(-1)
+    if (w, h) == (dw, dh):
+        return image
+    out = np.zeros(dw * dh * 3 // 2, np.uint8)
+    out[dw * dh :] = 128
+    cw, ch = min(w, dw), min(h, dh)  # the part in common, centred in both
+    sx, sy, dx, dy = (w - cw) // 4 * 2, (h - ch) // 4 * 2, (dw - cw) // 4 * 2, (dh - ch) // 4 * 2
+    for d, s, k in zip(planes(out, dw, dh), planes(image, w, h), (1, 2, 2)):
+        d[dy // k : (dy + ch) // k, dx // k : (dx + cw) // k] = s[sy // k : (sy + ch) // k, sx // k : (sx + cw) // k]
+    return out
+
+
+def health(fps, target, dropped=0):
+    """"good", "medium" or "bad" from the delivered frame rate and the frames the sender dropped."""
+    if not fps:
+        return "bad"
+    ratio, loss = fps / target, dropped / (fps + dropped)
+    if ratio >= 0.9 and loss <= 0.02:
+        return "good"
+    if ratio >= 0.6 and loss <= 0.15:
+        return "medium"
+    return "bad"
+
+
+def _selfcheck():
+    tall = av.VideoFrame.from_ndarray(np.full((640, 360, 3), 255, np.uint8), "rgb24")
+    scaler = VideoReformatter()
+    y = planes(compose(tall, 640, 360, scaler), 640, 360)[0]
+    assert y[:, :200].max() == 0 and y[:, 300:340].min() > 200, "bars on the sides, picture in the middle"
+    assert planes(compose(tall, 360, 640, scaler), 360, 640)[0].min() > 200, "same shape: untouched"
+
+
+_selfcheck()
+assert [health(30, 30), health(29, 30, 2), health(20, 30), health(10, 30), health(0, 30)] == [
+    "good", "medium", "medium", "bad", "bad"]
+
+
+def new_decoder():
+    ctx = av.CodecContext.create("h264", "r")
+    ctx.thread_type = "SLICE"  # frame threading would add one frame of delay per thread
+    ctx.options = {"flags": "low_delay"}
+    return ctx
+
+
+class Output:
+    """The live source: its decoded picture, and that picture fitted onto the virtual camera."""
+
+    cam = None
+
+    def __init__(self):
+        self.scaler = VideoReformatter()  # one per thread that scales: they are not thread-safe
+
+    def open(self, w, h, fps):
+        # shortcut: the old camera is closed before the new one is known to open (the
+        # driver allows a single producer), so a failure here leaves no camera until restart.
+        if self.cam:
+            self.cam.close()
+        self.cam = pyvirtualcam.Camera(w, h, fps, fmt=pyvirtualcam.PixelFormat.I420, backend="obs")
+        self.w, self.h, self.fps = w, h, fps
+        self.black = np.zeros(w * h * 3 // 2, np.uint8)
+        self.black[w * h :] = 128
+        self.blank()
+
+    def show(self, image):
+        self.frame = image, self.w, self.h  # one tuple, so readers never see a size mismatch
+        self.cam.send(image)
+
+    def blank(self):
+        self.source = self.picture = None  # picture: (source frame, its own pixels), for the lives
+        self.show(self.black)
+
+    def feed(self, ctx, data):
+        """Returns the number of frames shown; 0 means the decoder needs a keyframe."""
+        try:
+            frames = ctx.decode(av.Packet(data))
+        except av.error.FFmpegError:
+            return 0
+        for frame in frames:
+            self.source = frame.width, frame.height
+            native = compose(frame, *self.source, self.scaler)  # same size: just the pixels
+            self.picture = frame, native
+            self.show(native if self.source == (self.w, self.h) else compose(frame, self.w, self.h, self.scaler))
+        return len(frames)
+
+
+class Pcm:
+    """Bounded FIFO of microphone samples, primed with a fixed delay (see AUDIO_DELAY_MS)."""
+
+    def __init__(self):
+        self.lock, self.data = threading.Lock(), bytearray()
+        self.delay = AUDIO_RATE * AUDIO_DELAY_MS // 1000 * 2
+
+    def push(self, pcm):
+        with self.lock:
+            if not self.data:
+                self.data += bytes(self.delay)
+            self.data += pcm
+            late = len(self.data) - self.delay
+            if late > AUDIO_RATE // 2:  # 250 ms behind (clock drift, stall): jump back to live
+                del self.data[: late & ~1]
+
+    def pull(self, size):
+        with self.lock:
+            chunk = bytes(self.data[:size])
+            del self.data[:size]
+        return chunk + bytes(size - len(chunk))
+
+
+class Audio:
+    """Microphone of the live phone: played on an output device and mixed into the streams."""
+
+    def __init__(self):
+        self.play, self.program = Pcm(), Pcm()
+        self.stream, self.device, self.error, self.peak = None, "", "", 0.0
+
+    @staticmethod
+    def outputs():
+        wasapi = [i for i, api in enumerate(sounddevice.query_hostapis()) if "WASAPI" in api["name"]]
+        return [d for d in sounddevice.query_devices()
+                if d["hostapi"] in wasapi and d["max_output_channels"] > 0]
+
+    def open(self, name):
+        if self.stream:
+            self.stream.close()
+        self.stream, self.device, self.error = None, name, ""
+        if not name:
+            return
+        try:
+            index = next(d["index"] for d in self.outputs() if d["name"] == name)
+            self.stream = sounddevice.RawOutputStream(
+                samplerate=AUDIO_RATE, channels=1, dtype="int16", device=index, latency="low",
+                callback=self._fill, extra_settings=sounddevice.WasapiSettings(auto_convert=True))
+            self.stream.start()
+        except StopIteration:
+            self.error = f"Sortie audio introuvable : {name}"
+        except sounddevice.PortAudioError as error:
+            self.stream, self.error = None, str(error)
+
+    def _fill(self, out, frames, when, status):
+        out[:] = self.play.pull(len(out))
+
+    def feed(self, pcm):
+        pcm = pcm[: len(pcm) & ~1]
+        if not pcm:
+            return
+        self.peak = max(self.peak, float(np.abs(np.frombuffer(pcm, np.int16).astype(np.int32)).max()) / 32768)
+        if self.stream:
+            self.play.push(pcm)
+        self.program.push(pcm)
+
+    def level(self):
+        peak, self.peak = self.peak, 0.0
+        return round(peak, 3)
+
+
+@functools.lru_cache
+def pick_encoder():
+    """Hardware H.264 encoder if one really works on this machine, else x264."""
+    for name in ("h264_qsv", "h264_nvenc", "h264_amf"):
+        probe = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+             "testsrc2=size=1280x720:rate=30", "-frames:v", "5", "-c:v", name, "-f", "null", "-"],
+            capture_output=True, creationflags=NO_WINDOW)
+        if probe.returncode == 0:
+            return name
+    return "libx264"
+
+
+def stream_command(conf, size, clock, encoder, picture_port, sound_port):
+    w, h, fps, kbps = conf["width"], conf["height"], conf["fps"], conf["kbps"]
+    # ffmpeg frames the source to this live's format: it scales on several cores, outside Python.
+    filters = [] if size == (w, h) else [
+        f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}" if conf["fit"] == "fill"
+        else f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"]
+    filters += [f"fps={fps}"] if fps != clock else []
+    return [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-stats_period", "1",
+        # Raw source pictures and raw sound, each on a local socket.
+        # Not stdin: a Windows pipe moves 4 KB at a time, far too slow for 90 MB/s of pictures.
+        "-f", "rawvideo", "-pix_fmt", "yuv420p", "-video_size", f"{size[0]}x{size[1]}",
+        "-framerate", str(clock), "-i", f"tcp://127.0.0.1:{picture_port}?recv_buffer_size={SOCKET_BUFFER}",
+        "-f", "s16le", "-ar", str(AUDIO_RATE), "-ac", "1", "-i", f"tcp://127.0.0.1:{sound_port}",
+        *(["-vf", ",".join(filters)] if filters else []),
+        "-c:v", encoder, *(["-preset", "veryfast"] if encoder == "libx264" else []),
+        "-b:v", f"{kbps}k", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps * 2}k", "-g", str(fps * 2),
+        "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000",
+        "-f", "flv", "-flvflags", "no_duration_filesize", conf["url"].rstrip("/") + "/" + conf["key"],
+    ]
+
+
+class Stream:
+    """One live destination: an ffmpeg child frames the source to its format, encodes and sends it."""
+
+    def __init__(self, conf, size, fps, encoder):
+        # size: the source's own picture size when the live starts, so its pixels reach ffmpeg
+        # untouched; fps: rate of the program clock that calls push().
+        self.conf, self.size, self.fps = dict(conf), size, fps
+        self.state, self.error, self.last_error = "starting", "", ""
+        self.stats, self.dropped = {"sent_fps": 0, "sent_kbps": 0}, 0
+        # Two feeds with a thread each: ffmpeg reads them independently, so one thread writing
+        # both would deadlock. One second of backlog each, beyond that frames are skipped.
+        self.video, self.audio = queue.Queue(maxsize=fps), queue.Queue(maxsize=fps)
+        doors = [socket.create_server(("127.0.0.1", 0)) for _ in range(2)]  # ffmpeg connects to these
+        self.proc = subprocess.Popen(
+            stream_command(conf, size, fps, encoder, *(door.getsockname()[1] for door in doors)),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+        self.errors = threading.Thread(target=self._errors, daemon=True)
+        for job in (self.errors, threading.Thread(target=self._progress, daemon=True),
+                    threading.Thread(target=self._feed, args=(doors[0], self.video, self._framer()), daemon=True),
+                    threading.Thread(target=self._feed, args=(doors[1], self.audio, bytes), daemon=True)):
+            job.start()
+
+    @property
+    def active(self):
+        return self.state in ("starting", "live")
+
+    def push(self, picture, pcm):
+        """Called once per program frame, from the program thread only.
+
+        ffmpeg timestamps both feeds by counting what it receives, so a picture and its
+        slice of sound are queued together or skipped together: that keeps them in sync.
+        """
+        if self.video.full() or self.audio.full():
+            self.dropped += self.state == "live"  # frames skipped while ffmpeg connects are not losses
+        else:
+            self.video.put_nowait((picture,))
+            self.audio.put_nowait(pcm)
+
+    def stop(self):
+        self.state = "stopped"
+        threading.Timer(3, self.proc.kill).start()  # ffmpeg normally exits by itself once its feeds close
+
+    def _framer(self):
+        """Queued source picture -> the bytes ffmpeg expects, in the feeding thread."""
+        w, h = self.size
+        scaler, shown, image = VideoReformatter(), None, None
+        black = np.zeros(w * h * 3 // 2, np.uint8)
+        black[w * h :] = 128
+
+        def framed(item):
+            nonlocal shown, image
+            (picture,) = item
+            if picture is None:
+                return black
+            frame, native = picture
+            if (frame.width, frame.height) == (w, h):
+                return native  # the usual case: no work here at all
+            # shortcut: a source that changed shape mid-live (phone rotated, other source) is
+            # fitted with bars into the shape the live started with; restart the live to re-frame it.
+            if frame is not shown:
+                shown, image = frame, compose(frame, w, h, scaler)
+            return image
+
+        return framed
+
+    def _feed(self, door, feed, encode):
+        """Waits for ffmpeg to connect to `door`, then sends it every item queued on `feed`."""
+        door.settimeout(0.5)
+        link = None
+        try:
+            while self.active and link is None:
+                with contextlib.suppress(TimeoutError):
+                    link = door.accept()[0]
+            if link:
+                link.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SOCKET_BUFFER)
+            while self.active:
+                try:
+                    link.sendall(encode(feed.get(timeout=0.5)))
+                except queue.Empty:
+                    continue
+        except (OSError, ValueError, av.error.FFmpegError):
+            pass  # ffmpeg went away; _progress reports why
+        finally:
+            door.close()
+            if link:
+                link.close()
+
+    def _errors(self):
+        for raw in self.proc.stderr:
+            line = raw.decode(errors="replace").strip().replace(self.conf["key"], "***")
+            if line:
+                self.last_error = line
+
+    def _progress(self):
+        def number(value):
+            return int(value) if value and value.isdigit() else 0
+
+        block, frames, size, at = {}, 0, 0, time.monotonic()
+        for raw in self.proc.stdout:
+            key, _, value = raw.decode(errors="replace").strip().partition("=")
+            block[key] = value
+            if key != "progress":
+                continue
+            now, sent, total = time.monotonic(), number(block.get("frame")), number(block.get("total_size"))
+            if now > at:
+                self.stats = {"sent_fps": round((sent - frames) / (now - at), 1),
+                              "sent_kbps": round((total - size) * 8 / (now - at) / 1000)}
+            frames, size, at = sent, total, now
+            if sent and self.state == "starting":
+                self.state = "live"
+        code = self.proc.wait()
+        self.errors.join(timeout=1)
+        if self.state != "stopped":
+            self.state, self.error = "error", self.last_error or f"ffmpeg s'est arrêté (code {code})."
+
+
+class Phone:
+    def __init__(self, ws, remote):
+        self.ws, self.remote, self.ctx = ws, remote, new_decoder()
+        self.frames = self.bytes = self.dropped = 0
+        self.stats, self.mic, self.asked = {"fps": 0, "mbit": 0, "dropped": 0}, False, 0.0
+
+
+class Studio:
+    def __init__(self):
+        self.path = HERE / "settings.json"
+        saved = json.loads(self.path.read_text("utf-8")) if self.path.exists() else {}
+        self.settings = {**json.loads(json.dumps(DEFAULTS)), **saved}
+        self.ip = lan_ip()
+        self.pool = ThreadPoolExecutor(max_workers=1)  # everything touching the decoder and the camera
+        self.phones, self.streams = {}, {}
+        self.output, self.audio, self.chat = Output(), Audio(), Chat()
+        self.output.open(self.settings["width"], self.settings["height"], self.settings["fps"])
+        self.audio.open(self.settings["audio_device"])
+
+    def save(self):
+        self.path.write_text(json.dumps(self.settings, indent=2), "utf-8")
+
+    def stream_conf(self, request):
+        wanted = int(request.match_info["id"])
+        for conf in self.settings["streams"]:
+            if conf["id"] == wanted:
+                return conf
+        raise web.HTTPNotFound()
+
+    def camera(self, cam):
+        return next((c for c in self.settings["cameras"] if c["id"] == cam), None)
+
+    async def configure(self):
+        """Tell every connected source what to capture and whether it is the live one."""
+        for cam, phone in list(self.phones.items()):
+            c = self.camera(cam)
+            if not c:
+                continue
+            bitrate = min(80e6, c["width"] * c["height"] * c["fps"] * QUALITY[c["quality"]])
+            with contextlib.suppress(ConnectionError):
+                await phone.ws.send_json({"type": "config", "kind": c["kind"], "width": c["width"],
+                                          "height": c["height"], "fps": c["fps"], "bitrate": bitrate,
+                                          "live": cam == self.settings["live"]})
+
+    def state(self, after=None):
+        """Everything the panel shows; chat messages numbered above `after` only when it is given."""
+        s, out = self.settings, self.output
+        cameras = []
+        for c in s["cameras"]:
+            phone, live = self.phones.get(c["id"]), c["id"] == s["live"]
+            entry = {**c, "url": f"https://{self.ip}:{PHONE_PORT}/cam/{c['id']}",
+                     "connected": bool(phone), "live": live}
+            if phone:
+                seen, target = phone.stats["fps"], c["fps"]
+                if c["kind"] == "screen":  # a still screen sends few frames: judge it on losses only
+                    seen = target = max(seen, 1)
+                entry |= {"sent_fps": phone.stats["fps"], "mbit": phone.stats["mbit"],
+                          "dropped": phone.stats["dropped"], "mic": phone.mic,
+                          "health": health(seen, target, phone.stats["dropped"]) if live else ""}
+            cameras.append(entry)
+        streams = []
+        for conf in s["streams"]:
+            run = self.streams.get(conf["id"])
+            entry = {**conf, "state": "idle"}
+            if run:
+                entry |= {"state": run.state, "error": run.error, **run.stats, "dropped": run.dropped,
+                          "health": health(run.stats["sent_fps"], run.conf["fps"]) if run.state == "live" else ""}
+            streams.append(entry)
+        return {
+            "settings": {k: s[k] for k in ("width", "height", "fps", "audio_device")},
+            "source": out.source, "camera_device": out.cam.device, "cameras": cameras, "streams": streams,
+            "audio": {"devices": [d["name"] for d in self.audio.outputs()], "level": self.audio.level(),
+                      "error": self.audio.error},
+            "chat": {"messages": [] if after is None else self.chat.since(after), "sources": self.chat.summary()},
+        }
+
+
+STUDIO = web.AppKey("studio", Studio)
+
+
+def program(studio):
+    """Clock of the live streams: one program frame and its slice of sound per tick."""
+    due = time.perf_counter()
+    while True:
+        fps = studio.output.fps
+        due += 1 / fps
+        wait = due - time.perf_counter()
+        if wait > 0:
+            time.sleep(wait)
+        else:
+            due = time.perf_counter()  # fell behind: resume from now instead of bursting
+        live = [stream for stream in list(studio.streams.values()) if stream.active]
+        if live:
+            pcm = studio.audio.program.pull(AUDIO_RATE // fps * 2)
+            for stream in live:
+                stream.push(studio.output.picture, pcm)
+
+
+# ---- phones (HTTPS, LAN) ----
+
+async def phone_page(request):
+    if not request.app[STUDIO].camera(int(request.match_info["cam"])):
+        raise web.HTTPNotFound(text="Cette source n'existe plus.")
+    return web.FileResponse(HERE / "index.html", headers={"Cache-Control": "no-store"})
+
+
+async def phone_socket(request):
+    studio, cam = request.app[STUDIO], int(request.match_info["cam"])
+    if not studio.camera(cam):
+        raise web.HTTPNotFound()
+    ws = web.WebSocketResponse(max_msg_size=16 << 20)
+    await ws.prepare(request)
+    phone, previous = Phone(ws, request.remote), studio.phones.get(cam)
+    studio.phones[cam] = phone
+    if previous:
+        await previous.ws.close()  # one phone per camera, the newest wins
+    await studio.configure()
+    loop = asyncio.get_running_loop()
+    try:
+        async for message in ws:
+            if message.type == WSMsgType.TEXT:
+                report = json.loads(message.data)
+                phone.dropped += int(report.get("dropped", 0))
+                phone.mic = bool(report.get("mic"))
+            elif message.type == WSMsgType.BINARY and message.data and cam == studio.settings["live"]:
+                kind, body = message.data[0], message.data[1:]
+                if kind == 1:
+                    studio.audio.feed(body)
+                    continue
+                phone.frames += 1
+                phone.bytes += len(body)
+                # One worker thread: frames stay ordered, and a slow decode back-pressures
+                # the socket so the phone drops frames instead of piling up latency.
+                shown = await loop.run_in_executor(studio.pool, studio.output.feed, phone.ctx, body)
+                if not shown and loop.time() - phone.asked > 1:
+                    phone.asked = loop.time()
+                    await ws.send_json({"type": "key"})  # phones only send keyframes on request
+    finally:
+        if studio.phones.get(cam) is phone:
+            del studio.phones[cam]
+            if cam == studio.settings["live"]:
+                await loop.run_in_executor(studio.pool, studio.output.blank)
+    return ws
+
+
+# ---- control panel (HTTP, this PC only) ----
+
+@web.middleware
+async def local_only(request, handler):
+    # The panel can start a stream to any server, so only its own page may call it:
+    # this blocks other websites open in the browser (CSRF, DNS rebinding).
+    allowed = {f"localhost:{PANEL_PORT}", f"127.0.0.1:{PANEL_PORT}"}
+    origin = request.headers.get("Origin")
+    if request.host not in allowed or (origin and origin.split("//")[-1] not in allowed):
+        raise web.HTTPForbidden()
+    return await handler(request)
+
+
+def reply(studio):
+    return web.json_response(studio.state())
+
+
+async def panel_page(request):
+    return web.FileResponse(HERE / "panel.html", headers={"Cache-Control": "no-store"})
+
+
+async def get_state(request):
+    after = request.query.get("after", "0")
+    return web.json_response(request.app[STUDIO].state(int(after) if after.isdigit() else 0))
+
+
+async def set_settings(request):
+    studio, body = request.app[STUDIO], await request.json()
+    s = studio.settings
+    picture = tuple(int(body.get(k, s[k])) for k in ("width", "height", "fps"))
+    if picture != (s["width"], s["height"], s["fps"]):
+        if picture[:2] not in SIZES or picture[2] not in (30, 60):
+            raise web.HTTPBadRequest(text="Format d'image non pris en charge.")
+        if any(stream.active for stream in studio.streams.values()):
+            raise web.HTTPConflict(text="Arrêtez les diffusions avant de changer l'image.")
+        s["width"], s["height"], s["fps"] = picture
+        await asyncio.get_running_loop().run_in_executor(studio.pool, studio.output.open, *picture)
+    if "audio_device" in body:
+        s["audio_device"] = str(body["audio_device"])
+        studio.audio.open(s["audio_device"])
+    studio.save()
+    await studio.configure()
+    return reply(studio)
+
+
+async def add_camera(request):
+    studio = request.app[STUDIO]
+    cameras = studio.settings["cameras"]
+    cameras.append({"id": max((c["id"] for c in cameras), default=0) + 1, **SOURCE})
+    studio.save()
+    return reply(studio)
+
+
+async def set_camera(request):
+    studio, body = request.app[STUDIO], await request.json()
+    c = studio.camera(int(request.match_info["id"]))
+    if not c:
+        raise web.HTTPNotFound()
+    try:
+        size, fps = (int(body.get("width", c["width"])), int(body.get("height", c["height"]))), int(body.get("fps", c["fps"]))
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="Définition et images par seconde doivent être des nombres.")
+    kind, quality = body.get("kind", c["kind"]), body.get("quality", c["quality"])
+    if size not in SIZES or fps not in (30, 60) or kind not in ("camera", "screen") or quality not in QUALITY:
+        raise web.HTTPBadRequest(text="Réglage de source non pris en charge.")
+    c |= {"kind": kind, "width": size[0], "height": size[1], "fps": fps, "quality": quality}
+    studio.save()
+    await studio.configure()
+    return reply(studio)
+
+
+async def remove_camera(request):
+    studio, cam = request.app[STUDIO], int(request.match_info["id"])
+    s = studio.settings
+    c = studio.camera(cam)
+    if c:
+        s["cameras"].remove(c)
+        phone = studio.phones.pop(cam, None)
+        if phone:
+            await phone.ws.close()
+        if s["live"] == cam:
+            await go_live(studio, s["cameras"][0]["id"] if s["cameras"] else 0)
+        studio.save()
+    return reply(studio)
+
+
+async def go_live(studio, cam):
+    studio.settings["live"] = cam
+    if cam in studio.phones:
+        studio.phones[cam].ctx = new_decoder()  # the phone answers "live" with a keyframe
+    await asyncio.get_running_loop().run_in_executor(studio.pool, studio.output.blank)
+    await studio.configure()
+
+
+async def set_live(request):
+    studio, cam = request.app[STUDIO], int(request.match_info["id"])
+    if not studio.camera(cam):
+        raise web.HTTPNotFound()
+    await go_live(studio, cam)
+    studio.save()
+    return reply(studio)
+
+
+async def qr_code(request):
+    studio = request.app[STUDIO]
+    out = io.BytesIO()
+    segno.make(f"https://{studio.ip}:{PHONE_PORT}/cam/{int(request.match_info['id'])}").save(
+        out, kind="svg", scale=4, border=2)
+    return web.Response(body=out.getvalue(), content_type="image/svg+xml")
+
+
+def jpeg(image, w, h):
+    frame = av.VideoFrame.from_ndarray(image.reshape(h * 3 // 2, w), "yuv420p")
+    frame = frame.reformat(1280, 1280 * h // w // 2 * 2, "yuvj420p", interpolation="BILINEAR")
+    ctx = av.CodecContext.create("mjpeg", "w")
+    ctx.width, ctx.height, ctx.pix_fmt, ctx.time_base = frame.width, frame.height, "yuvj420p", Fraction(1, 25)
+    ctx.bit_rate, ctx.options = 30_000_000, {"qmin": "2", "qmax": "5"}  # sharp: it is how the picture gets judged
+    return b"".join(bytes(packet) for packet in ctx.encode(frame) + ctx.encode(None))
+
+
+async def preview(request):
+    """Program picture as 720p MJPEG, up to 25 frames a second, for the panel's monitor."""
+    studio, loop, seen = request.app[STUDIO], asyncio.get_running_loop(), None
+    response = web.StreamResponse(headers={
+        "Content-Type": "multipart/x-mixed-replace; boundary=frame", "Cache-Control": "no-store"})
+    await response.prepare(request)
+    with contextlib.suppress(ConnectionError):
+        while True:
+            current = studio.output.frame
+            if current[0] is not seen:
+                seen = current[0]
+                data = await loop.run_in_executor(None, jpeg, *current)
+                await response.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n"
+                                     % len(data) + data + b"\r\n")
+            await asyncio.sleep(0.04)
+    return response
+
+
+async def set_stream(request):
+    studio, body = request.app[STUDIO], await request.json()
+    conf = studio.stream_conf(request)
+    run = studio.streams.get(conf["id"])
+    if run and run.active:
+        raise web.HTTPConflict(text="Arrêtez cette diffusion avant de la modifier.")
+    url = str(body.get("url", conf["url"])).strip()
+    if url and not url.startswith(("rtmp://", "rtmps://")):
+        raise web.HTTPBadRequest(text="L'URL du serveur doit commencer par rtmp:// ou rtmps://")
+    try:
+        width, height, fps, kbps = (int(body.get(k, conf[k])) for k in ("width", "height", "fps", "kbps"))
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="Largeur, hauteur et débit doivent être des nombres.")
+    if not (160 <= width <= 3840 and 160 <= height <= 3840) or width % 2 or height % 2:
+        raise web.HTTPBadRequest(text="Largeur et hauteur : nombres pairs entre 160 et 3840.")
+    if fps not in (30, 60) or not 300 <= kbps <= 40000:
+        raise web.HTTPBadRequest(text="Débit entre 300 et 40000 kbit/s, 30 ou 60 images par seconde.")
+    channel = str(body.get("channel", conf["channel"])).strip().lstrip("@").lower()
+    conf |= {"url": url, "key": str(body.get("key", conf["key"])).strip(), "channel": channel,
+             "width": width, "height": height,
+             "fps": fps, "kbps": kbps, "fit": "fit" if body.get("fit", conf["fit"]) == "fit" else "fill"}
+    studio.save()
+    studio.chat.follow(studio.settings["streams"])
+    return reply(studio)
+
+
+async def start_stream(request):
+    studio = request.app[STUDIO]
+    conf = studio.stream_conf(request)
+    if not conf["url"] or not conf["key"]:
+        raise web.HTTPBadRequest(text="Renseignez l'URL du serveur et la clé de diffusion.")
+    if not shutil.which("ffmpeg"):
+        raise web.HTTPBadRequest(text="ffmpeg est introuvable : installez-le (winget install Gyan.FFmpeg).")
+    previous = studio.streams.pop(conf["id"], None)
+    if previous:
+        previous.stop()
+    encoder = await asyncio.get_running_loop().run_in_executor(None, pick_encoder)
+    out = studio.output
+    studio.streams[conf["id"]] = Stream(conf, out.source or (out.w, out.h), out.fps, encoder)
+    return reply(studio)
+
+
+async def stop_stream(request):
+    studio = request.app[STUDIO]
+    run = studio.streams.pop(studio.stream_conf(request)["id"], None)
+    if run:
+        run.stop()
+    return reply(studio)
+
+
+async def phone_stats(app):
+    studio = app[STUDIO]
+
+    async def every_second():
+        while True:
+            await asyncio.sleep(1)
+            for phone in list(studio.phones.values()):
+                phone.stats = {"fps": phone.frames, "mbit": round(phone.bytes * 8 / 1e6, 1),
+                               "dropped": phone.dropped}
+                phone.frames = phone.bytes = phone.dropped = 0
+
+    task = asyncio.create_task(every_second())
+    yield
+    task.cancel()
+
+
+async def serve():
+    if sys.platform == "win32":
+        # Above normal priority: decoding must not stutter while a video call loads the CPU.
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x8000)
+
+    studio = Studio()
+    studio.chat.follow(studio.settings["streams"])
+    threading.Thread(target=program, args=(studio,), daemon=True).start()
+
+    phones = web.Application()
+    phones.add_routes([web.get(r"/cam/{cam:\d+}", phone_page), web.get(r"/cam/{cam:\d+}/ws", phone_socket)])
+    panel = web.Application(middlewares=[local_only])
+    panel.cleanup_ctx.append(phone_stats)
+    panel.add_routes([
+        web.get("/", panel_page), web.get("/api/state", get_state), web.get("/preview", preview),
+        web.get(r"/qr/{id:\d+}.svg", qr_code), web.post("/api/settings", set_settings),
+        web.post("/api/cameras", add_camera), web.delete(r"/api/cameras/{id:\d+}", remove_camera),
+        web.post(r"/api/cameras/{id:\d+}", set_camera),
+        web.post(r"/api/cameras/{id:\d+}/live", set_live), web.post(r"/api/streams/{id:\d+}", set_stream),
+        web.post(r"/api/streams/{id:\d+}/start", start_stream),
+        web.post(r"/api/streams/{id:\d+}/stop", stop_stream),
+    ])
+    for app, host, port, tls in ((phones, "0.0.0.0", PHONE_PORT, tls_context(studio.ip)),
+                                 (panel, "127.0.0.1", PANEL_PORT, None)):
+        app[STUDIO] = studio
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, host, port, ssl_context=tls).start()
+
+    print(f"Camera virtuelle : {studio.output.cam.device}")
+    print(f"Regie            : http://localhost:{PANEL_PORT}")
+    for c in studio.settings["cameras"]:
+        print(f"Source {c['id']}         : https://{studio.ip}:{PHONE_PORT}/cam/{c['id']}")
+    print("Ctrl+C pour arreter.")
+    if "--no-browser" not in sys.argv:
+        webbrowser.open(f"http://localhost:{PANEL_PORT}")
+    try:
+        await asyncio.Event().wait()
+    finally:
+        for stream in studio.streams.values():
+            stream.stop()
+        studio.output.cam.close()
+
+
+if __name__ == "__main__":
+    with contextlib.suppress(KeyboardInterrupt):
+        asyncio.run(serve())

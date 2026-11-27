@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+# Generated on first run. key.pem is a private key and settings.json holds stream keys: never commit them.
+cert.pem
+key.pem
+settings.json
+# Local certificate and private key found in the folder, and tool caches.
+auto.crt
+auto.key
+.impeccable/
