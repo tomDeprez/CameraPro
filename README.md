@@ -14,6 +14,12 @@
   <img alt="100 % local" src="https://img.shields.io/badge/100%25-local-3de1ff?style=for-the-badge">
 </p>
 
+<p align="center">
+  <a href="https://github.com/tomDeprez/CameraPro/releases/latest/download/CameraPro-Setup.exe">
+    <img alt="Télécharger CameraPro pour Windows" src="https://img.shields.io/badge/T%C3%A9l%C3%A9charger%20pour%20Windows-CameraPro--Setup.exe-ff3d8b?style=for-the-badge&logo=windows&logoColor=white">
+  </a>
+</p>
+
 > **In English:** CameraPro turns a phone (or another computer's screen) into a high-quality webcam on Windows and
 > multistreams it to Twitch, Kick and TikTok at once, each in its own format (landscape or vertical). Local-first
 > phone-as-webcam and lightweight OBS companion: virtual camera, hardware encoding, unified chat and viewer counts.
@@ -30,11 +36,33 @@
 | **Chat unifié** | Les messages Twitch et Kick au même endroit, avec le nombre de spectateurs par plateforme et le total. |
 | **Contrôle du flux** | Indicateur Bon / Moyen / Mauvais sur chaque source et chaque live, images perdues, débit réel. |
 
-## Démarrage rapide
+## Installer
 
-Prérequis : Windows 10 ou 11, [Python 3.12](https://www.python.org/downloads/), [OBS Studio](https://obsproject.com/fr)
-(pour son pilote de caméra virtuelle, OBS n'a pas besoin de tourner) et [FFmpeg](https://ffmpeg.org/) pour les lives
-(`winget install Gyan.FFmpeg`).
+1. Téléchargez **[CameraPro-Setup.exe](https://github.com/tomDeprez/CameraPro/releases/latest/download/CameraPro-Setup.exe)**
+   et lancez-le. L'installeur ouvre le port des téléphones dans le pare-feu et ajoute CameraPro au menu Démarrer.
+2. Installez [OBS Studio](https://obsproject.com/fr) si ce n'est pas fait : CameraPro utilise son pilote de caméra
+   virtuelle (OBS n'a pas besoin de tourner).
+3. Pour les lives, installez [FFmpeg](https://ffmpeg.org/) : `winget install Gyan.FFmpeg`.
+
+L'installeur n'est pas signé : Windows SmartScreen affiche « Windows a protégé votre ordinateur ». Cliquez sur
+**Informations complémentaires**, puis **Exécuter quand même**.
+
+**Mises à jour.** À chaque démarrage, la version installée regarde si une version plus récente est publiée ici et
+affiche alors un bouton de téléchargement dans la régie. Relancer l'installeur par-dessus met à jour sans perdre vos
+réglages (ils sont dans `%APPDATA%\CameraPro`).
+
+CameraPro tourne sans fenêtre : la régie s'ouvre dans le navigateur, et le bouton **Quitter** l'arrête.
+
+## Premier direct
+
+1. Dans la régie, cliquez sur **Réglages et lien** d'une source et scannez le QR code avec le téléphone (même Wi-Fi).
+2. Acceptez l'avertissement de certificat (il est auto-signé : les navigateurs exigent HTTPS pour ouvrir la caméra).
+3. Dans votre logiciel de visio, choisissez la caméra **OBS Virtual Camera**.
+4. Pour un live : collez le serveur RTMP et la clé de stream de la plateforme dans **Réglages**, puis **Lancer**.
+
+## Depuis les sources
+
+Prérequis : Windows 10 ou 11, [Python 3.12](https://www.python.org/downloads/), OBS Studio et FFmpeg comme ci-dessus.
 
 ```bat
 git clone https://github.com/tomDeprez/CameraPro.git
@@ -43,18 +71,18 @@ start.bat
 ```
 
 `start.bat` installe les dépendances au premier lancement, démarre le serveur et ouvre la régie sur
-`http://localhost:8444`.
+`http://localhost:8444`. Lancé ainsi, CameraPro ne cherche pas de mise à jour : `git pull` s'en charge.
 
-1. Dans la régie, cliquez sur **Réglages et lien** d'une source et scannez le QR code avec le téléphone (même Wi-Fi).
-2. Acceptez l'avertissement de certificat (il est auto-signé : les navigateurs exigent HTTPS pour ouvrir la caméra).
-3. Dans votre logiciel de visio, choisissez la caméra **OBS Virtual Camera**.
-4. Pour un live : collez le serveur RTMP et la clé de stream de la plateforme dans **Réglages**, puis **Lancer**.
-
-Le pare-feu Windows doit laisser entrer le port 8443 (PowerShell en administrateur) :
+Sans l'installeur, ouvrez vous-même le port 8443 du pare-feu (PowerShell en administrateur) :
 
 ```powershell
 New-NetFirewallRule -DisplayName "CameraPro" -Direction Inbound -Protocol TCP -LocalPort 8443 -Action Allow
 ```
+
+Pour fabriquer l'installeur : `.venv\Scripts\python build.py` (PyInstaller et
+[Inno Setup](https://jrsoftware.org/isinfo.php) requis). Pour publier une version : changez `VERSION` dans
+`server.py`, relancez `build.py`, puis
+`gh release create v<VERSION> dist\CameraPro-Setup.exe --title "CameraPro <VERSION>" --generate-notes`.
 
 ## Comment ça marche
 
@@ -90,7 +118,9 @@ image perdue, environ un cœur de processeur pour les trois encodeurs.
 | `panel.html` | La régie (sur le PC, `localhost` uniquement) |
 | `editor.js`, `editor.css` | L'éditeur de scènes de la régie |
 | `index.html` | La page ouverte sur le téléphone ou sur l'autre PC |
-| `start.bat` | Installation et lancement |
+| `start.bat` | Installation et lancement depuis les sources |
+| `build.py`, `installer.iss` | Fabrication de l'exe (PyInstaller) et de l'installeur (Inno Setup) |
+| `assets/make_art.py` | Dessine l'icône et les images de l'installeur |
 
 ## Limites connues
 

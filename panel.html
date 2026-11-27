@@ -54,6 +54,8 @@
   .cta:hover { transform: translateY(-1px); filter: brightness(1.1); box-shadow: 0 12px 34px -8px var(--pink); }
   .cta:active { transform: translateY(1px); }
   .cta.stop { background: var(--bad); box-shadow: 0 8px 28px -10px var(--bad); }
+  .version { color: var(--soft); font-size: 13px; align-self: flex-end; }
+  .cta.update { display: inline-flex; align-items: center; text-decoration: none; background: var(--cyan); color: #07060d; box-shadow: none; }
   .ghost { border: 1px solid var(--edge); background: var(--glass); border-radius: 10px; padding: 6px 12px; font-size: 13px; color: var(--soft); transition: border-color .15s, color .15s; }
   .ghost:hover { border-color: var(--edge-strong); color: var(--text); }
 
@@ -164,8 +166,10 @@
 <div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
 <div class="app">
   <header class="bar">
-    <div class="brand"><span class="lens" aria-hidden="true"></span><h1>CameraPro</h1></div>
+    <div class="brand"><span class="lens" aria-hidden="true"></span><h1>CameraPro</h1><span class="version" id="version"></span></div>
+    <a class="cta update" id="update" target="_blank" rel="noopener" hidden></a>
     <ul class="checks" id="checks" aria-label="Vérifications"></ul>
+    <button class="ghost" id="quit" type="button">Quitter</button>
     <button class="cta" id="master" type="button">Lancer tous les lives</button>
   </header>
   <p id="notice" role="alert" hidden></p>
@@ -389,6 +393,12 @@ function renderChecks(s) {
     item.append(lamp(level), el('b', '', name), el('span', '', text));
     return item;
   }));
+  $('version').textContent = 'v' + s.version;
+  $('update').hidden = !s.update;
+  if (s.update) {
+    $('update').href = s.update.url;
+    $('update').textContent = `Mise à jour ${s.update.version} disponible : télécharger`;
+  }
   const master = $('master');
   master.classList.toggle('stop', running.length > 0);
   master.textContent = running.length ? 'Arrêter tous les lives' : 'Lancer tous les lives';
@@ -652,7 +662,16 @@ setInterval(() => {
 // Encoding the preview costs CPU on the PC: stop it while this tab is hidden.
 document.addEventListener('visibilitychange', () => { $('monitor').src = document.hidden ? '' : '/preview'; });
 
-const poll = () => { if (!document.hidden) call('GET', `/api/state?after=${lastMessage}`); };
+let stopped = false;
+$('quit').onclick = async () => {
+  stopped = true;
+  await fetch('/api/quit', { method: 'POST' }).catch(() => {});
+  clearTimeout(noticeTimer);
+  $('notice').textContent = 'CameraPro est arrêté : lives, caméra virtuelle et sources sont coupés. Relancez-le pour continuer.';
+  $('notice').hidden = false;
+};
+
+const poll = () => { if (!document.hidden && !stopped) call('GET', `/api/state?after=${lastMessage}`); };
 poll();
 setInterval(poll, 1000);
 </script>

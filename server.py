@@ -13,6 +13,7 @@ import functools
 import io
 import ipaddress
 import json
+import os
 import queue
 import shutil
 import socket
@@ -21,11 +22,14 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 
+import aiohttp
 import av
 import numpy as np
 import pyvirtualcam
@@ -37,7 +41,13 @@ from av.video.reformatter import VideoReformatter
 from chat import Chat
 from scenes import TRANSITIONS, Compositor, clean_layers, planes
 
-HERE = Path(__file__).parent
+VERSION = "1.0.0"  # also read by build.py; a release is tagged "v" + this
+RELEASES = "https://api.github.com/repos/tomDeprez/CameraPro/releases/latest"
+FROZEN = getattr(sys, "frozen", False)  # True in the installed program (PyInstaller), False when run from source
+HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))  # the pages and scripts served to browsers
+# Settings and the certificate: beside the code when run from source, per user once installed
+# (the program's own folder is read-only then).
+DATA = Path(os.environ["APPDATA"]) / "CameraPro" if FROZEN else Path(__file__).parent
 PHONE_PORT, PANEL_PORT = 8443, 8444
 AUDIO_RATE = 48000  # mono s16 everywhere; the phone page captures at this rate
 # shortcut: the microphone is delayed by a fixed amount to match the slower video path,
@@ -78,7 +88,7 @@ def lan_ip():
 
 def tls_context(ip):
     """Phones only expose the camera on HTTPS, so serve a self-signed certificate."""
-    cert, key = HERE / "cert.pem", HERE / "key.pem"
+    cert, key = DATA / "cert.pem", DATA / "key.pem"
     # shortcut: certificate is never renewed (825 days), delete cert.pem to regenerate.
     if not cert.exists():
         from cryptography import x509
@@ -287,7 +297,7 @@ def pick_encoder():
         probe = subprocess.run(
             ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
              "testsrc2=size=1280x720:rate=30", "-frames:v", "5", "-c:v", name, "-f", "null", "-"],
-            capture_output=True, creationflags=NO_WINDOW)
+            stdin=subprocess.DEVNULL, capture_output=True, creationflags=NO_WINDOW)
         if probe.returncode == 0:
             return name
     return "libx264"
@@ -467,7 +477,10 @@ class Phone:
 
 class Studio:
     def __init__(self):
-        self.path = HERE / "settings.json"
+        DATA.mkdir(parents=True, exist_ok=True)
+        self.path = DATA / "settings.json"
+        self.update = None  # {"version", "url"} once a newer release is known
+        self.quit = asyncio.Event()
         saved = json.loads(self.path.read_text("utf-8")) if self.path.exists() else {}
         self.settings = {**json.loads(json.dumps(DEFAULTS)), **saved}
         self.ip = lan_ip()
@@ -542,6 +555,7 @@ class Studio:
             "settings": {k: s[k] for k in ("width", "height", "fps", "audio_device", "transition", "transition_ms")},
             "source": out.source, "camera_device": out.cam.device, "cameras": cameras, "streams": streams,
             "templates": s["templates"], "template": s["template"],
+            "version": VERSION, "update": self.update,
             "audio": {"devices": [d["name"] for d in self.audio.outputs()], "level": self.audio.level(),
                       "error": self.audio.error},
             "chat": {"messages": [] if after is None else self.chat.since(after), "sources": self.chat.summary()},
@@ -914,6 +928,34 @@ async def phone_stats(app):
     task.cancel()
 
 
+def newer(candidate, current):
+    """True if version "1.2.10" is above "1.2.9"; raises ValueError on anything that is not numbers and dots."""
+    return [int(part) for part in candidate.split(".")] > [int(part) for part in current.split(".")]
+
+
+assert newer("1.0.1", "1.0.0") and newer("1.10.0", "1.9.9") and not newer("1.0.0", "1.0.0") and not newer("0.9", "1.0.0")
+
+
+async def find_update(studio):
+    """Asks GitHub for the latest release; the panel offers the installer when it is newer than this copy."""
+    try:
+        async with studio.chat.session.get(RELEASES, timeout=aiohttp.ClientTimeout(total=10),
+                                           headers={"Accept": "application/vnd.github+json"}) as response:
+            release = await response.json()
+        latest = release["tag_name"].lstrip("v")
+        if newer(latest, VERSION):
+            installer = next((a["browser_download_url"] for a in release["assets"] if a["name"].endswith(".exe")),
+                             release["html_url"])
+            studio.update = {"version": latest, "url": installer}
+    except (aiohttp.ClientError, asyncio.TimeoutError, AttributeError, KeyError, TypeError, ValueError):
+        pass  # offline, or no release yet: nothing to offer
+
+
+async def quit_app(request):
+    request.app[STUDIO].quit.set()
+    return web.json_response({})
+
+
 async def serve():
     if sys.platform == "win32":
         # Above normal priority: decoding must not stutter while a video call loads the CPU.
@@ -940,7 +982,7 @@ async def serve():
         web.post(r"/api/streams/{id:\d+}/stop", stop_stream),
         web.get(r"/{name:editor\.(?:js|css)}", panel_file), web.get("/api/thumbs", thumbs),
         web.post(r"/api/templates/{id:\d+}", save_template), web.delete(r"/api/templates/{id:\d+}", remove_template),
-        web.post(r"/api/templates/{id:\d+}/air", air_template),
+        web.post(r"/api/templates/{id:\d+}/air", air_template), web.post("/api/quit", quit_app),
     ])
     for app, host, port, tls in ((phones, "0.0.0.0", PHONE_PORT, tls_context(studio.ip)),
                                  (panel, "127.0.0.1", PANEL_PORT, None)):
@@ -956,14 +998,38 @@ async def serve():
     print("Ctrl+C pour arreter.")
     if "--no-browser" not in sys.argv:
         webbrowser.open(f"http://localhost:{PANEL_PORT}")
+    # Only the installed program looks for updates: a copy run from source is updated with git.
+    checking = asyncio.create_task(find_update(studio)) if FROZEN or "--check-updates" in sys.argv else None
     try:
-        await asyncio.Event().wait()
+        await studio.quit.wait()
     finally:
+        if checking:
+            checking.cancel()
         for stream in studio.streams.values():
             stream.stop()
         studio.output.cam.close()
 
 
-if __name__ == "__main__":
-    with contextlib.suppress(KeyboardInterrupt):
+def main():
+    panel = f"http://127.0.0.1:{PANEL_PORT}"
+    try:  # already running (the installed program has no window): just show its panel again
+        urllib.request.urlopen(f"{panel}/api/state", timeout=1).close()
+        webbrowser.open(panel.replace("127.0.0.1", "localhost"))
+        return
+    except (urllib.error.URLError, OSError):
+        pass
+    try:
         asyncio.run(serve())
+    except KeyboardInterrupt:
+        pass
+    except Exception as error:
+        if not FROZEN:
+            raise
+        # No console in the installed program: say why it cannot start.
+        hint = ("OBS Studio doit être installé : CameraPro utilise sa caméra virtuelle. "
+                "Fermez aussi OBS s'il utilise déjà cette caméra.\n\n") if "obs" in str(error).lower() else ""
+        ctypes.windll.user32.MessageBoxW(None, f"{hint}{type(error).__name__} : {error}", "CameraPro", 0x10)
+
+
+if __name__ == "__main__":
+    main()

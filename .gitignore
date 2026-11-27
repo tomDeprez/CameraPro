@@ -1,5 +1,9 @@
 .venv/
 __pycache__/
+# Produced by build.py
+build/
+dist/
+CameraPro.spec
 # Generated on first run. key.pem is a private key and settings.json holds stream keys: never commit them.
 cert.pem
 key.pem
