@@ -49,6 +49,33 @@ def blend(dst, src, alpha):
     dst[...] = (src * alpha + dst * (256 - alpha)) >> 8
 
 
+TRANSITIONS = ("cut", "fade", "slide", "wipe", "dip")
+
+
+def transition(kind, old, new, t, w, h):
+    """The canvas part-way (0 < t < 1) from the `old` picture to the `new` one."""
+    t = t * t * (3 - 2 * t)  # ease in and out
+    if kind in ("fade", "dip"):
+        if kind == "dip":  # through black: the old picture goes out, then the new one comes in
+            old, new, t = (old, None, t * 2) if t < 0.5 else (None, new, t * 2 - 1)
+        k = np.uint16(round(t * 256))
+        out = np.empty_like(old if old is not None else new)
+        for plane, (a, b) in enumerate(zip(planes(old, w, h) if old is not None else (0, 128, 128),
+                                           planes(new, w, h) if new is not None else (0, 128, 128))):
+            planes(out, w, h)[plane][...] = (a * (256 - k) + b * k) >> 8
+        return out
+    out = old.copy()
+    shift = even(round(w * t))
+    for o, a, b, s in zip(planes(out, w, h), planes(old, w, h), planes(new, w, h), (1, 2, 2)):
+        x = shift // s
+        if kind == "slide" and x:  # the new picture pushes the old one out to the left
+            o[:, : o.shape[1] - x] = a[:, x:]
+            o[:, o.shape[1] - x :] = b[:, :x]
+        elif x:  # wipe: the new picture is uncovered from the left
+            o[:, :x] = b[:, :x]
+    return out
+
+
 class Outline:
     """Per-pixel coverage of one layer's shape and outline, computed once for a placement.
 
@@ -115,9 +142,25 @@ class Compositor:
         self.w, self.h = w, h
         self.scalers, self.scaled, self.outlines = {}, {}, {}
         self.layers, self.frames, self.image = None, None, None
+        self.scene, self.leaving = None, None  # leaving: (old picture, kind, step, steps) during a transition
 
-    def render(self, layers, pictures):
-        """Flat I420 canvas; `pictures` maps a source id to (frame, the frame's own I420 pixels)."""
+    def render(self, layers, pictures, scene=None, change=("cut", 0)):
+        """Flat I420 canvas; `pictures` maps a source id to (frame, the frame's own I420 pixels).
+
+        scene: what identifies the scene (the template's id). When it changes, the picture goes
+        from the old scene to the new one with `change`: (kind of transition, length in frames).
+        """
+        if scene != self.scene and self.image is not None and change[0] != "cut" and change[1] > 1:
+            self.leaving = self.image, change[0], 0, change[1]
+        self.scene = scene
+        image = self._scene(layers, pictures)
+        if self.leaving:
+            old, kind, step, steps = self.leaving
+            self.leaving = (old, kind, step + 1, steps) if step + 2 < steps else None
+            return transition(kind, old, image, (step + 1) / steps, self.w, self.h)
+        return image
+
+    def _scene(self, layers, pictures):
         frames = [pictures[layer["source"]][0] if layer["source"] in pictures else None for layer in layers]
         if layers is self.layers and len(frames) == len(self.frames) and all(
                 a is b for a, b in zip(frames, self.frames)):
@@ -221,6 +264,11 @@ def _selfcheck():
     assert y[92, 162] == 0, "corner of the layer's box is outside the circle: canvas shows through"
     assert v[90, 80] > 200, "red ring on the shape's left edge"
     assert y[10, 10] == EMPTY[0], "a layer whose source is missing is a grey box"
+    dark, bright = np.zeros(8 * 4 * 3 // 2, np.uint8), np.full(8 * 4 * 3 // 2, 200, np.uint8)
+    assert 90 < planes(transition("fade", dark, bright, 0.5, 8, 4), 8, 4)[0][0, 0] < 110, "half-way through a fade"
+    half = planes(transition("wipe", dark, bright, 0.5, 8, 4), 8, 4)[0]
+    assert half[0, 0] == 200 and half[0, 7] == 0, "wipe: new picture on the left, old one still on the right"
+    assert planes(transition("dip", bright, bright, 0.5, 8, 4), 8, 4)[0].max() == 0, "dip: black in the middle"
 
 
 _selfcheck()

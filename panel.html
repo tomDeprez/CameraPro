@@ -196,11 +196,27 @@
     <section class="scenes panel" aria-label="Scènes">
       <div class="scenes-head">
         <h2>Scènes</h2>
-        <div class="tabs" id="tabs"></div>
+        <button class="ghost" id="undo" type="button" hidden>Annuler</button>
+        <button class="ghost" id="redo" type="button" hidden>Rétablir</button>
+        <span id="saved" role="status"></span>
+        <label class="inline">Transition
+          <select id="transition">
+            <option value="cut">Coupe franche</option><option value="fade">Fondu</option><option value="slide">Glissement</option>
+            <option value="wipe">Volet</option><option value="dip">Fondu au noir</option>
+          </select>
+        </label>
+        <label class="inline">Durée
+          <select id="transition-ms">
+            <option value="300">0,3 s</option><option value="500">0,5 s</option><option value="800">0,8 s</option><option value="1200">1,2 s</option>
+          </select>
+        </label>
         <button class="ghost" id="rename" type="button" hidden>Renommer</button>
         <button class="ghost" id="remove" type="button" hidden>Supprimer ce template</button>
         <button class="cta" id="air" type="button" hidden>Passer à l'antenne</button>
       </div>
+      <div class="editor">
+      <aside class="rail" id="rail" aria-label="Templates"></aside>
+      <div class="work">
       <div class="palette" id="palette" hidden></div>
       <div class="toolbar" id="toolbar" hidden>
         <label>Source du calque <select id="layer-source"></select></label>
@@ -223,6 +239,8 @@
         <button class="ghost danger" id="layer-delete" type="button">Retirer le calque</button>
       </div>
       <div class="boards" id="boards"></div>
+      </div>
+      </div>
     </section>
 
     <section class="streams">

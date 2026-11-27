@@ -1,16 +1,19 @@
-// Scene editor: drag sources onto each live's canvas, move and resize them with snapping,
-// pick shapes and outlines. Uses the panel's helpers ($, el, button, notify, render, BRANDS, busy, sourceName).
+// Scene editor: pick a template on the side, drag sources onto each live's canvas, move and
+// resize them with snapping, pick shapes and outlines. Every change is saved at once and can be undone.
+// Uses the panel's helpers ($, el, button, call, sync, notify, render, BRANDS, busy, sourceName).
 
 const SNAP = 0.012;  // a dragged edge sticks to a guide within 1.2 % of the canvas
 const MIN = 0.05;    // smallest layer side, as a fraction of the canvas
 let editId = 0;      // template shown in the editor (not necessarily the one on air)
 let draft = null;    // its scenes, edited locally: {live id: [layers]}
+let baseline = '';   // the draft as last saved or loaded, as JSON: what "undo" goes back to
 let pending = 0;     // saves in flight: the server's copy is older than the draft until they land
 let dragging = false;
 let selected = null; // {stream, index}
 let activeBoard = 0; // live that receives a source clicked in the palette
-let tabsKey = '', boardsKey = '';
+let railKey = '', boardsKey = '', shownId = -1;
 let lastClick = { key: '', at: 0 };  // to tell a double-click on a layer (the nodes are rebuilt between clicks)
+const stacks = {};   // template id -> {undo: [json], redo: [json]}
 const thumbs = {};   // source id -> {bitmap, version}
 
 const layer = (source, x, y, w, h, extra = {}) =>
@@ -32,11 +35,13 @@ const PRESETS = [
       ? [layer(r.main, 0, 0, 0.5, 1), layer(r.cam, 0.5, 0, 0.5, 1)]
       : [layer(r.main, 0, 0, 1, 0.5), layer(r.cam, 0, 0.5, 1, 0.5)] },
 ];
-const STARTERS = [
-  { name: 'Gaming', text: 'Le jeu en grand, la caméra en coin. En vertical : jeu en haut, caméra en bas.', presets: [2, 4] },
-  { name: 'Discussion', text: 'La caméra en plein écran partout.', presets: [1, 1] },
-  { name: 'Duo', text: 'Deux sources côte à côte, empilées en vertical.', presets: [4, 4] },
-  { name: 'Vide', text: 'Des canevas vides à composer vous-même.', presets: null },
+// Whole templates: [preset for horizontal lives, preset for vertical lives].
+const MODELS = [
+  { name: 'Gaming', text: 'Jeu en grand, caméra en coin', presets: [2, 4] },
+  { name: 'Bulle', text: 'Jeu en grand, caméra en bulle', presets: [3, 3] },
+  { name: 'Discussion', text: 'Caméra en plein écran', presets: [1, 1] },
+  { name: 'Duo', text: 'Deux sources partagées', presets: [4, 4] },
+  { name: 'Vide', text: 'Canevas vides à composer', presets: null },
 ];
 
 function roles(s) {
@@ -45,8 +50,18 @@ function roles(s) {
   return { main: main ? main.id : 1, cam: cam ? cam.id : 1 };
 }
 
+const modelScenes = model => Object.fromEntries(state.streams.map(x => {
+  const a = x.width / x.height;
+  return [x.id, model.presets ? PRESETS[model.presets[a >= 1 ? 0 : 1]].make(roles(state), a) : []];
+}));
+
+function showSaved() {
+  $('saved').textContent = pending ? 'Enregistrement…' : draft ? 'Tout est enregistré' : '';
+}
+
 async function save(path, body, method = 'POST') {
   pending++;
+  showSaved();
   try {
     const response = await fetch(path, { method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
     pending--;
@@ -55,49 +70,99 @@ async function save(path, body, method = 'POST') {
     pending--;
     notify('CameraPro ne répond plus : relancez start.bat.');
   }
+  showSaved();
 }
 
-function commit() {
-  boardsKey = '';
+const stack = () => stacks[editId] = stacks[editId] || { undo: [], redo: [] };
+
+// Draw the draft and save it. Each change becomes one step of the undo history.
+function commit(history = true) {
+  const now = JSON.stringify(draft);
+  if (history && now !== baseline) {
+    stack().undo.push(baseline);
+    if (stack().undo.length > 100) stack().undo.shift();
+    stack().redo.length = 0;
+  }
+  baseline = now;
+  boardsKey = railKey = '';
   renderBoards(state);
   renderToolbar(state);
+  renderHistory();
   return save(`/api/templates/${editId}`, { scenes: draft });
 }
 
-async function createTemplate(starter) {
-  const r = roles(state), scenes = {};
-  for (const x of state.streams) {
-    const a = x.width / x.height;
-    scenes[x.id] = starter.presets ? PRESETS[starter.presets[a >= 1 ? 0 : 1]].make(r, a) : [];
-  }
-  await save('/api/templates/0', { name: starter.name, scenes });
+function travel(from, to) {
+  if (!draft || !stack()[from].length) return;
+  stack()[to].push(baseline);
+  draft = JSON.parse(stack()[from].pop());
+  selected = null;
+  commit(false);
+}
+const undo = () => travel('undo', 'redo');
+const redo = () => travel('redo', 'undo');
+
+function renderHistory() {
+  $('undo').disabled = !draft || !stack().undo.length;
+  $('redo').disabled = !draft || !stack().redo.length;
+}
+
+async function createTemplate(model) {
+  await save('/api/templates/0', { name: model.name, scenes: modelScenes(model) });
   editId = Math.max(...state.templates.map(t => t.id));
   selected = null;
   render(state);
 }
 
-function renderTabs(s) {
-  const key = JSON.stringify([s.templates.map(t => [t.id, t.name]), s.template, editId]);
-  if (key === tabsKey) return;
-  tabsKey = key;
-  const tabs = s.templates.map(t => {
-    const tab = button('tab' + (t.id === s.template ? ' air' : ''), undefined, () => { editId = t.id; selected = null; render(state); });
-    tab.setAttribute('aria-pressed', String(t.id === editId));
-    tab.append(el('span', 'lamp bad'), t.name, ...(t.id === s.template ? [el('span', '', '(à l\'antenne)')] : []));
-    return tab;
+const place = (node, l) => Object.assign(node.style, {
+  left: l.x * 100 + '%', top: l.y * 100 + '%', width: l.w * 100 + '%', height: l.h * 100 + '%' });
+
+// A scene as a tiny diagram: the camera in pink, the rest in grey.
+function mini(layers, aspect, height) {
+  const box = el('span', 'mini'), r = roles(state);
+  box.style.height = height + 'px';
+  box.style.width = Math.round(height * aspect) + 'px';
+  layers.forEach((l, index) => {
+    const part = el('i', l.source === r.cam && (r.cam !== r.main || index) ? 'face' : '');
+    place(part, l);
+    if (l.shape === 'circle') part.style.borderRadius = '50%';
+    box.append(part);
   });
-  const menu = el('details', 'menu');
-  menu.append(el('summary', 'tab', 'Nouveau template'));
-  const list = el('div', 'menu-list');
-  for (const starter of STARTERS) {
-    const item = button('', undefined, () => { menu.open = false; createTemplate(starter); });
-    item.append(el('b', '', starter.name), el('span', '', starter.text));
-    list.append(item);
-  }
-  menu.append(list);
-  $('tabs').replaceChildren(...tabs, menu);
+  return box;
+}
+
+function minis(scenes) {
+  const row = el('span', 'minis');
+  for (const x of state.streams) row.append(mini(scenes[x.id] || [], x.width / x.height, 34));
+  return row;
+}
+
+// The side list: saved templates (click to open, one click to put on air) and models to start from.
+function renderRail(s) {
+  const key = JSON.stringify([s.templates, s.template, editId, s.streams.map(x => [x.id, x.width, x.height]), s.cameras.map(c => [c.id, c.kind])]);
+  if (key === railKey) return;
+  railKey = key;
+  const rail = $('rail');
+  const cards = s.templates.map(t => {
+    const card = el('div', 'tpl' + (t.id === editId ? ' current' : '') + (t.id === s.template ? ' air' : ''));
+    const open = button('open', undefined, () => { editId = t.id; selected = null; render(state); });
+    open.setAttribute('aria-pressed', String(t.id === editId));
+    open.append(minis(t.scenes), el('b', '', t.name));
+    card.append(open, t.id === s.template
+      ? el('span', 'on-air', 'À l\'antenne')
+      : button('ghost go-air', 'Mettre à l\'antenne', () => save(`/api/templates/${t.id}/air`)));
+    return card;
+  });
+  const models = MODELS.map(model => {
+    const card = button('tpl model', undefined, () => createTemplate(model));
+    card.append(minis(modelScenes(model)), el('b', '', model.name), el('span', 'note', model.text));
+    return card;
+  });
+  rail.replaceChildren(
+    el('h3', '', 'Mes templates'),
+    ...(cards.length ? cards : [el('p', 'note', 'Aucun pour l\'instant. Choisissez un modèle ci-dessous : il devient un template à vous, modifiable.')]),
+    el('h3', '', 'Modèles prêts à l\'emploi'), ...models);
   const has = s.templates.some(t => t.id === editId);
-  $('air').hidden = $('rename').hidden = $('remove').hidden = !has;
+  $('air').hidden = $('rename').hidden = $('remove').hidden = $('undo').hidden = $('redo').hidden = !has;
   $('air').classList.toggle('stop', editId === s.template);
   $('air').textContent = editId === s.template ? 'Retirer de l\'antenne' : 'Passer à l\'antenne';
 }
@@ -112,7 +177,7 @@ function renderPalette(s) {
     chip.draggable = true;
     chip.ondragstart = event => event.dataTransfer.setData('text/plain', String(c.id));
     return chip;
-  }), el('span', '', 'Double-clic sur un calque : plein canevas. Maj pendant le redimensionnement : proportions gardées.'));
+  }), el('span', '', 'Suppr : retirer le calque. Ctrl+Z : annuler. Double-clic : plein canevas. Maj en redimensionnant : proportions gardées.'));
 }
 
 function addLayer(streamId, source, at) {
@@ -131,9 +196,6 @@ function addLayer(streamId, source, at) {
   selected = { stream: streamId, index: layers.length - 1 };
   commit();
 }
-
-const place = (node, l) => Object.assign(node.style, {
-  left: l.x * 100 + '%', top: l.y * 100 + '%', width: l.w * 100 + '%', height: l.h * 100 + '%' });
 
 // Same shapes and outlines as scenes.py draws, at the board's scale.
 function dress(node, l, board, x) {
@@ -191,13 +253,13 @@ function startDrag(event, x, index, mode) {
   if (event.button) return;
   event.preventDefault();
   event.stopPropagation();
+  if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();  // keys go to the canvas
   const node = event.currentTarget, board = node.parentElement, box = board.getBoundingClientRect();
   const layers = draft[x.id], l = layers[index], start = { ...l };
   const others = layers.filter((_, i) => i !== index);
   const reselect = !selected || selected.stream !== x.id || selected.index !== index;
   selected = { stream: x.id, index };
   activeBoard = x.id;
-  board.focus({ preventScroll: true });
   let moved = false;
   dragging = true;
   node.classList.add('selected');
@@ -243,27 +305,40 @@ function startDrag(event, x, index, mode) {
   };
 }
 
-function boardKeys(event, x) {
-  if (!selected || selected.stream !== x.id) return;
-  const layers = draft[x.id], l = layers[selected.index];
-  const step = event.shiftKey ? 0.02 : 0.005;
-  const moves = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] };
-  if (moves[event.key]) {
-    l.x = Math.min(Math.max(l.x + moves[event.key][0], 0), 1 - l.w);
-    l.y = Math.min(Math.max(l.y + moves[event.key][1], 0), 1 - l.h);
-  } else if (event.key === 'Delete' || event.key === 'Backspace') {
-    layers.splice(selected.index, 1);
-    selected = null;
-  } else if (event.key === 'Escape') {
-    selected = null;
-    boardsKey = '';
-    renderBoards(state);
-    renderToolbar(state);
-    return;
+function deselect() {
+  selected = null;
+  boardsKey = '';
+  renderBoards(state);
+  renderToolbar(state);
+}
+
+// Keyboard, wherever the focus is on the page (except while typing in a field).
+document.addEventListener('keydown', event => {
+  if (!draft || event.target.closest('input, select, textarea') || document.querySelector('dialog[open]')) return;
+  const mod = event.ctrlKey || event.metaKey, key = event.key.toLowerCase();
+  if (mod && key === 'z' && !event.shiftKey) undo();
+  else if (mod && (key === 'y' || key === 'z')) redo();
+  else if (mod && key === 's') {  // nothing to do: every change is saved as it is made
+    $('saved').classList.remove('flash');
+    void $('saved').offsetWidth;
+    $('saved').classList.add('flash');
+  } else if (selected && !mod) {
+    const layers = draft[selected.stream], l = layers[selected.index];
+    const step = event.shiftKey ? 0.02 : 0.005;
+    const moves = { arrowleft: [-step, 0], arrowright: [step, 0], arrowup: [0, -step], arrowdown: [0, step] };
+    if (moves[key]) {
+      l.x = Math.min(Math.max(l.x + moves[key][0], 0), 1 - l.w);
+      l.y = Math.min(Math.max(l.y + moves[key][1], 0), 1 - l.h);
+      commit();
+    } else if (key === 'delete' || key === 'backspace') {
+      layers.splice(selected.index, 1);
+      selected = null;
+      commit();
+    } else if (key === 'escape') deselect();
+    else return;
   } else return;
   event.preventDefault();
-  commit();
-}
+});
 
 function renderBoards(s) {
   const boards = $('boards');
@@ -273,35 +348,30 @@ function renderBoards(s) {
   boardsKey = key;
   if (!draft) {
     boards.style.gridTemplateColumns = '1fr';
-    const starters = el('div', 'starters');
-    for (const starter of STARTERS) {
-      const card = button('starter', undefined, () => createTemplate(starter));
-      card.append(el('b', '', starter.name), el('span', '', starter.text));
-      starters.append(card);
-    }
     boards.replaceChildren(el('p', 'hint', 'Un template donne une scène à chaque live : quelles sources, où, avec quel contour. ' +
-      'Créez-en plusieurs et changez-en pendant le direct. Commencez par un modèle :'), starters);
+      'Choisissez un modèle dans la liste de gauche pour commencer, puis arrangez-le ici. ' +
+      'Créez-en plusieurs et passez de l\'un à l\'autre pendant le direct.'));
     return;
   }
   boards.style.gridTemplateColumns = s.streams.map(x => `${x.width / x.height}fr`).join(' ');
+  boards.classList.toggle('swap', shownId !== editId);  // a short fade when another template is opened
+  shownId = editId;
   const r = roles(s);
   boards.replaceChildren(...s.streams.map(x => {
     const column = el('div', 'board-col');
     const head = el('div', 'board-head');
     const mark = el('span', 'mark', x.name[0]);
-    mark.style.setProperty('--brand', BRANDS[x.name] || 'var(--violet)');
     mark.style.background = BRANDS[x.name] || 'var(--violet)';
     head.append(mark, el('b', '', x.name), el('span', '', `${x.width} × ${x.height}`));
     const layers = draft[x.id] || [];
     if (busy(x) && !x.composed && layers.length) head.append(el('span', 'warn', 'Relancez ce live pour appliquer la scène.'));
     const board = el('div', 'board');
     board.style.aspectRatio = `${x.width} / ${x.height}`;
-    board.tabIndex = 0;
-    board.setAttribute('aria-label', `Canevas ${x.name}. Flèches : déplacer le calque sélectionné. Suppr : le retirer.`);
-    board.onkeydown = event => boardKeys(event, x);
+    board.setAttribute('role', 'group');
+    board.setAttribute('aria-label', `Canevas ${x.name}`);
     board.onpointerdown = () => {
       activeBoard = x.id;
-      if (selected) { selected = null; boardsKey = ''; renderBoards(state); renderToolbar(state); }
+      if (selected) deselect();
     };
     board.ondragover = event => { event.preventDefault(); board.classList.add('drop'); };
     board.ondragleave = () => board.classList.remove('drop');
@@ -334,20 +404,12 @@ function renderBoards(s) {
     });
     const presets = el('div', 'presets');
     const a = x.width / x.height;
+    presets.append(el('span', 'note', 'Dispositions :'));
     for (const preset of PRESETS) {
-      const made = preset.make(r, a);
       const pick = button('preset', undefined, () => { draft[x.id] = preset.make(roles(state), a); selected = null; commit(); });
       pick.title = preset.name;
       pick.setAttribute('aria-label', `${preset.name}, sur ${x.name}`);
-      const mini = el('span', 'mini');
-      mini.style.width = 30 * a + 'px';
-      for (const l of made) {
-        const box = el('i', l.source === r.cam && made.length > 1 || preset === PRESETS[1] ? 'cam' : '');
-        place(box, l);
-        if (l.shape === 'circle') box.style.borderRadius = '50%';
-        mini.append(box);
-      }
-      pick.append(mini);
+      pick.append(mini(preset.make(r, a), a, 30));
       presets.append(pick);
     }
     presets.append(button('preset clear', 'Vider', () => { draft[x.id] = []; selected = null; commit(); }));
@@ -378,14 +440,21 @@ function renderToolbar(s) {
 function renderEditor(s) {
   if (!s.templates.some(t => t.id === editId)) editId = s.template || (s.templates[0] ? s.templates[0].id : 0);
   const template = s.templates.find(t => t.id === editId);
-  if (!dragging && !pending) draft = template ? structuredClone(template.scenes) : null;
+  if (!dragging && !pending) {
+    draft = template ? structuredClone(template.scenes) : null;
+    baseline = JSON.stringify(draft);
+  }
   if (selected && !(draft && draft[selected.stream] && draft[selected.stream][selected.index])) selected = null;
   for (const id of Object.keys(thumbs)) {
     if (!s.cameras.some(c => c.id === Number(id) && c.connected)) { thumbs[id].bitmap.close(); delete thumbs[id]; }
   }
-  renderTabs(s);
+  renderRail(s);
   renderPalette(s);
   $('palette').hidden = !draft;
+  sync($('transition'), s.settings.transition);
+  sync($('transition-ms'), s.settings.transition_ms);
+  renderHistory();
+  showSaved();
   if (!dragging) { renderBoards(s); renderToolbar(s); }
 }
 
@@ -410,18 +479,22 @@ $('layer-back').onclick = () => changeLayer((l, layers) => {
 $('layer-fill').onclick = () => changeLayer(l => Object.assign(l, { x: 0, y: 0, w: 1, h: 1 }));
 $('layer-delete').onclick = () => changeLayer((l, layers) => { layers.splice(selected.index, 1); selected = null; });
 
+$('undo').onclick = undo;
+$('redo').onclick = redo;
 $('air').onclick = () => save(`/api/templates/${editId === state.template ? 0 : editId}/air`);
 $('remove').onclick = async () => {
   await save(`/api/templates/${editId}`, undefined, 'DELETE');
+  delete stacks[editId];
   editId = 0;
   render(state);
 };
 $('rename').onclick = () => {
-  const template = state.templates.find(t => t.id === editId);
-  $('rename-name').value = template.name;
+  $('rename-name').value = state.templates.find(t => t.id === editId).name;
   $('rename-dialog').showModal();
 };
 $('rename-form').onsubmit = () => { save(`/api/templates/${editId}`, { name: $('rename-name').value }); };
+$('transition').onchange = $('transition-ms').onchange = () =>
+  call('POST', '/api/settings', { transition: $('transition').value, transition_ms: Number($('transition-ms').value) });
 
 // Live pictures inside the layers: the server sends small JPEGs of each connected source.
 function watchThumbs() {

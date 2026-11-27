@@ -35,7 +35,7 @@ from aiohttp import WSMsgType, web
 from av.video.reformatter import VideoReformatter
 
 from chat import Chat
-from scenes import Compositor, clean_layers, planes
+from scenes import TRANSITIONS, Compositor, clean_layers, planes
 
 HERE = Path(__file__).parent
 PHONE_PORT, PANEL_PORT = 8443, 8444
@@ -54,6 +54,7 @@ DEFAULTS = {
     "cameras": [{"id": 1, **SOURCE}], "live": 1,
     # A template holds one scene (a list of layers, see scenes.py) per live; "template" is the one on air.
     "templates": [], "template": 0,
+    "transition": "fade", "transition_ms": 500,  # how lives go from one template's scene to the next
     "streams": [
         {"id": 1, "name": "Twitch", "url": "rtmp://live.twitch.tv/app", "key": "", "channel": "",
          "width": 1920, "height": 1080, "fps": 30, "kbps": 6000, "fit": "fill"},
@@ -372,11 +373,11 @@ class Stream:
 
         def framed(program):
             nonlocal shown, image
-            layers, pictures, live = program
+            layers, pictures, live, scene, change = program
             if compositor:
                 if not layers:
                     whole[0]["source"], layers = live, whole
-                return compositor.render(layers, pictures)
+                return compositor.render(layers, pictures, scene, change)
             picture = pictures.get(live)
             if picture is None:
                 return black
@@ -538,7 +539,7 @@ class Studio:
                           "health": health(run.stats["sent_fps"], run.conf["fps"]) if run.state == "live" else ""}
             streams.append(entry)
         return {
-            "settings": {k: s[k] for k in ("width", "height", "fps", "audio_device")},
+            "settings": {k: s[k] for k in ("width", "height", "fps", "audio_device", "transition", "transition_ms")},
             "source": out.source, "camera_device": out.cam.device, "cameras": cameras, "streams": streams,
             "templates": s["templates"], "template": s["template"],
             "audio": {"devices": [d["name"] for d in self.audio.outputs()], "level": self.audio.level(),
@@ -568,7 +569,8 @@ def program(studio):
             pictures = {cam: phone.picture for cam, phone in list(studio.phones.items()) if phone.picture}
             for stream in live:
                 scene = template["scenes"].get(str(stream.conf["id"])) if template else None
-                stream.push((scene, pictures, studio.settings["live"]), pcm)
+                change = studio.settings["transition"], round(studio.settings["transition_ms"] * fps / 1000)
+                stream.push((scene, pictures, studio.settings["live"], studio.settings["template"], change), pcm)
 
 
 # ---- phones (HTTPS, LAN) ----
@@ -661,6 +663,10 @@ async def set_settings(request):
             raise web.HTTPConflict(text="Arrêtez les diffusions avant de changer l'image.")
         s["width"], s["height"], s["fps"] = picture
         await asyncio.get_running_loop().run_in_executor(studio.pool, studio.output.open, *picture)
+    if body.get("transition") in TRANSITIONS:
+        s["transition"] = body["transition"]
+    if isinstance(body.get("transition_ms"), int):
+        s["transition_ms"] = min(max(body["transition_ms"], 100), 2000)
     if "audio_device" in body:
         s["audio_device"] = str(body["audio_device"])
         studio.audio.open(s["audio_device"])

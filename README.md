@@ -26,7 +26,7 @@
 | **Écran d'un autre PC** | Même lien, type « Ordinateur » : l'autre PC partage son écran ou son jeu, avec le son. Le PC de jeu ne fait que capturer, la régie encode les lives. |
 | **Plusieurs sources** | Autant de téléphones et d'écrans que voulu, chacun avec sa définition, ses images par seconde et sa qualité. Un clic pour changer de source en plein direct. |
 | **Multistream** | Twitch, Kick et TikTok en même temps, chacun dans son format : 1920 × 1080 horizontal, 1080 × 1920 vertical, débit et cadrage au choix. |
-| **Scènes par plateforme** | Un éditeur glisser-déposer par live : posez les sources sur le canevas, déplacez-les et redimensionnez-les avec des guides aimantés, choisissez forme (rectangle, coins arrondis, cercle) et contour (ligne, néon, dégradé, ombre). Dispositions toutes faites, plusieurs templates, changement de template en plein direct. |
+| **Scènes par plateforme** | Un éditeur glisser-déposer par live : posez les sources sur le canevas, déplacez-les et redimensionnez-les avec des guides aimantés, choisissez forme (rectangle, coins arrondis, cercle) et contour (ligne, néon, dégradé, ombre). Modèles prêts à l'emploi, plusieurs templates, changement de template en plein direct avec transition (fondu, glissement, volet, fondu au noir). Annulation avec Ctrl+Z. |
 | **Chat unifié** | Les messages Twitch et Kick au même endroit, avec le nombre de spectateurs par plateforme et le total. |
 | **Contrôle du flux** | Indicateur Bon / Moyen / Mauvais sur chaque source et chaque live, images perdues, débit réel. |
 
