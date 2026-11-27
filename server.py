@@ -41,7 +41,7 @@ from av.video.reformatter import VideoReformatter
 from chat import Chat
 from scenes import TRANSITIONS, Compositor, clean_layers, even, planes
 
-VERSION = "1.0.1"  # also read by build.py; a release is tagged "v" + this
+VERSION = "1.0.2"  # also read by build.py; a release is tagged "v" + this
 RELEASES = "https://api.github.com/repos/tomDeprez/CameraPro/releases/latest"
 FROZEN = getattr(sys, "frozen", False)  # True in the installed program (PyInstaller), False when run from source
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))  # the pages and scripts served to browsers
@@ -911,7 +911,15 @@ async def set_stream(request):
     conf = studio.stream_conf(request)
     run = studio.streams.get(conf["id"])
     if run and run.active:
-        raise web.HTTPConflict(text="Arrêtez cette diffusion avant de la modifier.")
+        # A running live keeps the format and server it started with. Its chat channel is
+        # separate from the picture, so that one may still be set.
+        if any(str(body[k]).strip() != str(conf[k]) for k in ("url", "key", "width", "height", "fps", "kbps", "fit")
+               if k in body):
+            raise web.HTTPConflict(text="Arrêtez ce live avant de changer son format, son serveur ou sa clé.")
+        conf["channel"] = str(body.get("channel", conf["channel"])).strip().lstrip("@").lower()
+        studio.save()
+        studio.chat.follow(studio.settings["streams"])
+        return reply(studio)
     url = str(body.get("url", conf["url"])).strip()
     if url and not url.startswith(("rtmp://", "rtmps://")):
         raise web.HTTPBadRequest(text="L'URL du serveur doit commencer par rtmp:// ou rtmps://")

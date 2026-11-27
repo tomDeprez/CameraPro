@@ -621,11 +621,13 @@ function renderStreams(s) {
     strip.querySelector('.dims').textContent = `${x.width} × ${x.height}`;
     strip.querySelector('.more').textContent =
       `${x.width > x.height ? 'Horizontal' : x.width < x.height ? 'Vertical' : 'Carré'}, ${x.fps} images/s, ${count(x.kbps)} kbit/s`;
-    for (const field of strip.querySelectorAll('[name]')) { sync(field, x[field.name] ?? ''); field.disabled = busy(x); }
+    // A running live keeps its format and server; only its chat channel can still be set.
+    for (const field of strip.querySelectorAll('[name]')) { sync(field, x[field.name] ?? ''); field.disabled = busy(x) && field.name !== 'channel'; }
     const stats = strip.querySelector('.strip-stats');
     if (x.state === 'live') {
       stats.replaceChildren(lamp(x.health), el('strong', '', HEALTH[x.health]),
-        el('span', '', `${x.sent_fps} images/s, ${count(x.sent_kbps)} kbit/s` + (x.dropped ? `, ${x.dropped} images sautées` : '')));
+        el('span', '', `${x.sent_fps} images/s, ${count(x.sent_kbps)} kbit/s` + (x.dropped ? `, ${x.dropped} images sautées` : '') +
+          (x.channel ? '' : '. Pour le chat et les spectateurs, ajoutez le nom de la chaîne dans Réglages.')));
     } else if (x.state === 'error') {
       stats.replaceChildren(lamp('bad'), el('span', '', x.error));
     } else if (x.state === 'starting') {
