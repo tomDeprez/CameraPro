@@ -35,6 +35,7 @@ from aiohttp import WSMsgType, web
 from av.video.reformatter import VideoReformatter
 
 from chat import Chat
+from scenes import Compositor, clean_layers, planes
 
 HERE = Path(__file__).parent
 PHONE_PORT, PANEL_PORT = 8443, 8444
@@ -51,6 +52,8 @@ SOURCE = {"kind": "camera", "width": 1920, "height": 1080, "fps": 30, "quality":
 DEFAULTS = {
     "width": 1920, "height": 1080, "fps": 30, "audio_device": "",  # the program picture
     "cameras": [{"id": 1, **SOURCE}], "live": 1,
+    # A template holds one scene (a list of layers, see scenes.py) per live; "template" is the one on air.
+    "templates": [], "template": 0,
     "streams": [
         {"id": 1, "name": "Twitch", "url": "rtmp://live.twitch.tv/app", "key": "", "channel": "",
          "width": 1920, "height": 1080, "fps": 30, "kbps": 6000, "fit": "fill"},
@@ -111,16 +114,6 @@ def tls_context(ip):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     return context
-
-
-def planes(buf, w, h):
-    """Y, U, V views of a flat I420 buffer."""
-    y, c = w * h, w * h // 4
-    return (
-        buf[:y].reshape(h, w),
-        buf[y : y + c].reshape(h // 2, w // 2),
-        buf[y + c :].reshape(h // 2, w // 2),
-    )
 
 
 def compose(frame, dw, dh, scaler):
@@ -196,21 +189,17 @@ class Output:
         self.cam.send(image)
 
     def blank(self):
-        self.source = self.picture = None  # picture: (source frame, its own pixels), for the lives
+        self.source = None
         self.show(self.black)
 
-    def feed(self, ctx, data):
-        """Returns the number of frames shown; 0 means the decoder needs a keyframe."""
-        try:
-            frames = ctx.decode(av.Packet(data))
-        except av.error.FFmpegError:
-            return 0
-        for frame in frames:
+    def feed(self, phone, data):
+        """Decodes for the live source and shows it. Returns the frames shown; 0 asks for a keyframe."""
+        shown = phone.decode(data)
+        if shown:
+            frame, native = phone.picture
             self.source = frame.width, frame.height
-            native = compose(frame, *self.source, self.scaler)  # same size: just the pixels
-            self.picture = frame, native
             self.show(native if self.source == (self.w, self.h) else compose(frame, self.w, self.h, self.scaler))
-        return len(frames)
+        return shown
 
 
 class Pcm:
@@ -237,11 +226,17 @@ class Pcm:
 
 
 class Audio:
-    """Microphone of the live phone: played on an output device and mixed into the streams."""
+    """Sound of the sources on air, mixed: played on an output device and sent to the lives."""
 
     def __init__(self):
-        self.play, self.program = Pcm(), Pcm()
+        self.feeds = {}  # source id -> (buffer for the output device, buffer for the lives)
         self.stream, self.device, self.error, self.peak = None, "", "", 0.0
+
+    def mixed(self, which, size):
+        total = np.zeros(size // 2, np.int32)
+        for buffers in list(self.feeds.values()):
+            total += np.frombuffer(buffers[which].pull(size), np.int16)
+        return np.clip(total, -32768, 32767).astype(np.int16).tobytes()
 
     @staticmethod
     def outputs():
@@ -267,16 +262,17 @@ class Audio:
             self.stream, self.error = None, str(error)
 
     def _fill(self, out, frames, when, status):
-        out[:] = self.play.pull(len(out))
+        out[:] = self.mixed(0, len(out))
 
-    def feed(self, pcm):
+    def feed(self, cam, pcm):
         pcm = pcm[: len(pcm) & ~1]
         if not pcm:
             return
         self.peak = max(self.peak, float(np.abs(np.frombuffer(pcm, np.int16).astype(np.int32)).max()) / 32768)
+        play, program = self.feeds.setdefault(cam, (Pcm(), Pcm()))
         if self.stream:
-            self.play.push(pcm)
-        self.program.push(pcm)
+            play.push(pcm)
+        program.push(pcm)
 
     def level(self):
         peak, self.peak = self.peak, 0.0
@@ -321,10 +317,11 @@ def stream_command(conf, size, clock, encoder, picture_port, sound_port):
 class Stream:
     """One live destination: an ffmpeg child frames the source to its format, encodes and sends it."""
 
-    def __init__(self, conf, size, fps, encoder):
-        # size: the source's own picture size when the live starts, so its pixels reach ffmpeg
-        # untouched; fps: rate of the program clock that calls push().
-        self.conf, self.size, self.fps = dict(conf), size, fps
+    def __init__(self, conf, size, fps, encoder, composed):
+        # composed: this live has scenes, so its pictures are drawn here at its own format.
+        # Otherwise size is the live source's own picture size when the live starts: its pixels
+        # reach ffmpeg untouched and ffmpeg frames them. fps: rate of the program clock.
+        self.conf, self.size, self.fps, self.composed = dict(conf), size, fps, composed
         self.state, self.error, self.last_error = "starting", "", ""
         self.stats, self.dropped = {"sent_fps": 0, "sent_kbps": 0}, 0
         # Two feeds with a thread each: ffmpeg reads them independently, so one thread writing
@@ -344,8 +341,10 @@ class Stream:
     def active(self):
         return self.state in ("starting", "live")
 
-    def push(self, picture, pcm):
+    def push(self, program, pcm):
         """Called once per program frame, from the program thread only.
+
+        program: (this live's scene or None, {source id: picture}, id of the live source).
 
         ffmpeg timestamps both feeds by counting what it receives, so a picture and its
         slice of sound are queued together or skipped together: that keeps them in sync.
@@ -353,7 +352,7 @@ class Stream:
         if self.video.full() or self.audio.full():
             self.dropped += self.state == "live"  # frames skipped while ffmpeg connects are not losses
         else:
-            self.video.put_nowait((picture,))
+            self.video.put_nowait(program)
             self.audio.put_nowait(pcm)
 
     def stop(self):
@@ -361,15 +360,24 @@ class Stream:
         threading.Timer(3, self.proc.kill).start()  # ffmpeg normally exits by itself once its feeds close
 
     def _framer(self):
-        """Queued source picture -> the bytes ffmpeg expects, in the feeding thread."""
+        """Queued program state -> the bytes ffmpeg expects, in the feeding thread."""
         w, h = self.size
         scaler, shown, image = VideoReformatter(), None, None
         black = np.zeros(w * h * 3 // 2, np.uint8)
         black[w * h :] = 128
+        compositor = Compositor(w, h) if self.composed else None
+        # the scene used when the template on air has none for this live: the live source, whole canvas
+        whole = [{"source": 0, "x": 0, "y": 0, "w": 1, "h": 1, "fit": self.conf["fit"],
+                  "shape": "rect", "style": "none", "color": "#ffffff"}]
 
-        def framed(item):
+        def framed(program):
             nonlocal shown, image
-            (picture,) = item
+            layers, pictures, live = program
+            if compositor:
+                if not layers:
+                    whole[0]["source"], layers = live, whole
+                return compositor.render(layers, pictures)
+            picture = pictures.get(live)
             if picture is None:
                 return black
             frame, native = picture
@@ -435,10 +443,25 @@ class Stream:
 
 
 class Phone:
+    """One connected source (a phone, or another computer's screen)."""
+
     def __init__(self, ws, remote):
         self.ws, self.remote, self.ctx = ws, remote, new_decoder()
         self.frames = self.bytes = self.dropped = 0
         self.stats, self.mic, self.asked = {"fps": 0, "mbit": 0, "dropped": 0}, False, 0.0
+        self.picture = None  # (latest decoded frame, its own I420 pixels)
+        self.scaler = VideoReformatter()
+        self.pool = ThreadPoolExecutor(max_workers=1)  # decodes this source when it is on air but not the live one
+
+    def decode(self, data):
+        """Returns the number of frames decoded; 0 means the decoder needs a keyframe."""
+        try:
+            frames = self.ctx.decode(av.Packet(data))
+        except av.error.FFmpegError:
+            return 0
+        for frame in frames:
+            self.picture = frame, compose(frame, frame.width, frame.height, self.scaler)  # same size: just the pixels
+        return len(frames)
 
 
 class Studio:
@@ -466,8 +489,19 @@ class Studio:
     def camera(self, cam):
         return next((c for c in self.settings["cameras"] if c["id"] == cam), None)
 
+    def template(self):
+        """The template on air, or None."""
+        return next((t for t in self.settings["templates"] if t["id"] == self.settings["template"]), None)
+
+    def on_air(self):
+        """Sources that must send pictures: the live one and those placed in the scenes on air."""
+        template = self.template()
+        used = {layer["source"] for layers in template["scenes"].values() for layer in layers} if template else set()
+        return used | {self.settings["live"]}
+
     async def configure(self):
-        """Tell every connected source what to capture and whether it is the live one."""
+        """Tell every connected source what to capture and whether it is on air."""
+        on_air = self.on_air()
         for cam, phone in list(self.phones.items()):
             c = self.camera(cam)
             if not c:
@@ -476,16 +510,16 @@ class Studio:
             with contextlib.suppress(ConnectionError):
                 await phone.ws.send_json({"type": "config", "kind": c["kind"], "width": c["width"],
                                           "height": c["height"], "fps": c["fps"], "bitrate": bitrate,
-                                          "live": cam == self.settings["live"]})
+                                          "live": cam in on_air})
 
     def state(self, after=None):
         """Everything the panel shows; chat messages numbered above `after` only when it is given."""
-        s, out = self.settings, self.output
+        s, out, on_air = self.settings, self.output, self.on_air()
         cameras = []
         for c in s["cameras"]:
-            phone, live = self.phones.get(c["id"]), c["id"] == s["live"]
+            phone, live = self.phones.get(c["id"]), c["id"] in on_air
             entry = {**c, "url": f"https://{self.ip}:{PHONE_PORT}/cam/{c['id']}",
-                     "connected": bool(phone), "live": live}
+                     "connected": bool(phone), "live": c["id"] == s["live"], "on_air": live}
             if phone:
                 seen, target = phone.stats["fps"], c["fps"]
                 if c["kind"] == "screen":  # a still screen sends few frames: judge it on losses only
@@ -500,11 +534,13 @@ class Studio:
             entry = {**conf, "state": "idle"}
             if run:
                 entry |= {"state": run.state, "error": run.error, **run.stats, "dropped": run.dropped,
+                          "composed": run.composed,
                           "health": health(run.stats["sent_fps"], run.conf["fps"]) if run.state == "live" else ""}
             streams.append(entry)
         return {
             "settings": {k: s[k] for k in ("width", "height", "fps", "audio_device")},
             "source": out.source, "camera_device": out.cam.device, "cameras": cameras, "streams": streams,
+            "templates": s["templates"], "template": s["template"],
             "audio": {"devices": [d["name"] for d in self.audio.outputs()], "level": self.audio.level(),
                       "error": self.audio.error},
             "chat": {"messages": [] if after is None else self.chat.since(after), "sources": self.chat.summary()},
@@ -527,9 +563,12 @@ def program(studio):
             due = time.perf_counter()  # fell behind: resume from now instead of bursting
         live = [stream for stream in list(studio.streams.values()) if stream.active]
         if live:
-            pcm = studio.audio.program.pull(AUDIO_RATE // fps * 2)
+            pcm = studio.audio.mixed(1, AUDIO_RATE // fps * 2)
+            template = studio.template()
+            pictures = {cam: phone.picture for cam, phone in list(studio.phones.items()) if phone.picture}
             for stream in live:
-                stream.push(studio.output.picture, pcm)
+                scene = template["scenes"].get(str(stream.conf["id"])) if template else None
+                stream.push((scene, pictures, studio.settings["live"]), pcm)
 
 
 # ---- phones (HTTPS, LAN) ----
@@ -558,22 +597,28 @@ async def phone_socket(request):
                 report = json.loads(message.data)
                 phone.dropped += int(report.get("dropped", 0))
                 phone.mic = bool(report.get("mic"))
-            elif message.type == WSMsgType.BINARY and message.data and cam == studio.settings["live"]:
+            elif message.type == WSMsgType.BINARY and message.data and cam in studio.on_air():
                 kind, body = message.data[0], message.data[1:]
                 if kind == 1:
-                    studio.audio.feed(body)
+                    studio.audio.feed(cam, body)
                     continue
                 phone.frames += 1
                 phone.bytes += len(body)
-                # One worker thread: frames stay ordered, and a slow decode back-pressures
-                # the socket so the phone drops frames instead of piling up latency.
-                shown = await loop.run_in_executor(studio.pool, studio.output.feed, phone.ctx, body)
+                # One worker thread per job: frames stay ordered, and a slow decode back-pressures
+                # the socket so the source drops frames instead of piling up latency. The live
+                # source also feeds the virtual camera, which only studio.pool may touch.
+                if cam == studio.settings["live"]:
+                    shown = await loop.run_in_executor(studio.pool, studio.output.feed, phone, body)
+                else:
+                    shown = await loop.run_in_executor(phone.pool, phone.decode, body)
                 if not shown and loop.time() - phone.asked > 1:
                     phone.asked = loop.time()
                     await ws.send_json({"type": "key"})  # phones only send keyframes on request
     finally:
+        phone.pool.shutdown(wait=False)
         if studio.phones.get(cam) is phone:
             del studio.phones[cam]
+            studio.audio.feeds.pop(cam, None)
             if cam == studio.settings["live"]:
                 await loop.run_in_executor(studio.pool, studio.output.blank)
     return ws
@@ -690,9 +735,9 @@ async def qr_code(request):
     return web.Response(body=out.getvalue(), content_type="image/svg+xml")
 
 
-def jpeg(image, w, h):
+def jpeg(image, w, h, width=1280):
     frame = av.VideoFrame.from_ndarray(image.reshape(h * 3 // 2, w), "yuv420p")
-    frame = frame.reformat(1280, 1280 * h // w // 2 * 2, "yuvj420p", interpolation="BILINEAR")
+    frame = frame.reformat(width, width * h // w // 2 * 2, "yuvj420p", interpolation="BILINEAR")
     ctx = av.CodecContext.create("mjpeg", "w")
     ctx.width, ctx.height, ctx.pix_fmt, ctx.time_base = frame.width, frame.height, "yuvj420p", Fraction(1, 25)
     ctx.bit_rate, ctx.options = 30_000_000, {"qmin": "2", "qmax": "5"}  # sharp: it is how the picture gets judged
@@ -715,6 +760,82 @@ async def preview(request):
                                      % len(data) + data + b"\r\n")
             await asyncio.sleep(0.04)
     return response
+
+
+async def thumbs(request):
+    """Small pictures of every connected source, for the scene editor: one byte of source id, then a JPEG."""
+    studio, loop, seen = request.app[STUDIO], asyncio.get_running_loop(), {}
+    ws = web.WebSocketResponse()
+    await ws.prepare(request)
+    with contextlib.suppress(ConnectionError):
+        while True:
+            for cam, phone in list(studio.phones.items()):
+                picture = phone.picture
+                if picture and seen.get(cam) is not picture[0] and cam < 256:
+                    seen[cam] = picture[0]
+                    data = await loop.run_in_executor(None, jpeg, picture[1], picture[0].width, picture[0].height, 320)
+                    await ws.send_bytes(bytes([cam]) + data)
+            try:  # doubles as the pause between rounds and as the way to notice the page left
+                if (await ws.receive(timeout=0.15)).type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED):
+                    break
+            except asyncio.TimeoutError:
+                pass
+    return ws
+
+
+def clean_scenes(studio, raw):
+    return {str(conf["id"]): clean_layers(raw.get(str(conf["id"]), [])) for conf in studio.settings["streams"]}
+
+
+async def save_template(request):
+    """Creates a template (id 0) or changes one: its name, its scenes, or both."""
+    studio, body, wanted = request.app[STUDIO], await request.json(), int(request.match_info["id"])
+    templates = studio.settings["templates"]
+    template = next((t for t in templates if t["id"] == wanted), None)
+    if wanted and not template:
+        raise web.HTTPNotFound()
+    try:
+        scenes = clean_scenes(studio, body["scenes"]) if "scenes" in body else None
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise web.HTTPBadRequest(text="Scène illisible.")
+    if not template:
+        if len(templates) >= 30:
+            raise web.HTTPBadRequest(text="30 templates au maximum.")
+        template = {"id": max((t["id"] for t in templates), default=0) + 1, "name": "",
+                    "scenes": clean_scenes(studio, {})}
+        templates.append(template)
+    if scenes is not None:
+        template["scenes"] = scenes
+    template["name"] = str(body.get("name", template["name"])).strip()[:40] or f"Template {template['id']}"
+    studio.save()
+    await studio.configure()  # the sources placed in the scenes on air may have changed
+    return reply(studio)
+
+
+async def remove_template(request):
+    studio, wanted = request.app[STUDIO], int(request.match_info["id"])
+    s = studio.settings
+    s["templates"] = [t for t in s["templates"] if t["id"] != wanted]
+    if s["template"] == wanted:
+        s["template"] = 0
+    studio.save()
+    await studio.configure()
+    return reply(studio)
+
+
+async def air_template(request):
+    """Puts a template on air (0: none, every live shows the live source)."""
+    studio, wanted = request.app[STUDIO], int(request.match_info["id"])
+    if wanted and not any(t["id"] == wanted for t in studio.settings["templates"]):
+        raise web.HTTPNotFound()
+    studio.settings["template"] = wanted
+    studio.save()
+    await studio.configure()
+    return reply(studio)
+
+
+async def panel_file(request):
+    return web.FileResponse(HERE / request.match_info["name"], headers={"Cache-Control": "no-store"})
 
 
 async def set_stream(request):
@@ -755,7 +876,11 @@ async def start_stream(request):
         previous.stop()
     encoder = await asyncio.get_running_loop().run_in_executor(None, pick_encoder)
     out = studio.output
-    studio.streams[conf["id"]] = Stream(conf, out.source or (out.w, out.h), out.fps, encoder)
+    # A live with a scene in any template is drawn here at its own format, so templates can be
+    # swapped while it runs; a live without scenes takes the cheaper path (ffmpeg frames it).
+    composed = any(t["scenes"].get(str(conf["id"])) for t in studio.settings["templates"])
+    size = (conf["width"], conf["height"]) if composed else out.source or (out.w, out.h)
+    studio.streams[conf["id"]] = Stream(conf, size, out.fps, encoder, composed)
     return reply(studio)
 
 
@@ -807,6 +932,9 @@ async def serve():
         web.post(r"/api/cameras/{id:\d+}/live", set_live), web.post(r"/api/streams/{id:\d+}", set_stream),
         web.post(r"/api/streams/{id:\d+}/start", start_stream),
         web.post(r"/api/streams/{id:\d+}/stop", stop_stream),
+        web.get(r"/{name:editor\.(?:js|css)}", panel_file), web.get("/api/thumbs", thumbs),
+        web.post(r"/api/templates/{id:\d+}", save_template), web.delete(r"/api/templates/{id:\d+}", remove_template),
+        web.post(r"/api/templates/{id:\d+}/air", air_template),
     ])
     for app, host, port, tls in ((phones, "0.0.0.0", PHONE_PORT, tls_context(studio.ip)),
                                  (panel, "127.0.0.1", PANEL_PORT, None)):

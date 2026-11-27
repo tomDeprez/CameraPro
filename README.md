@@ -26,6 +26,7 @@
 | **Écran d'un autre PC** | Même lien, type « Ordinateur » : l'autre PC partage son écran ou son jeu, avec le son. Le PC de jeu ne fait que capturer, la régie encode les lives. |
 | **Plusieurs sources** | Autant de téléphones et d'écrans que voulu, chacun avec sa définition, ses images par seconde et sa qualité. Un clic pour changer de source en plein direct. |
 | **Multistream** | Twitch, Kick et TikTok en même temps, chacun dans son format : 1920 × 1080 horizontal, 1080 × 1920 vertical, débit et cadrage au choix. |
+| **Scènes par plateforme** | Un éditeur glisser-déposer par live : posez les sources sur le canevas, déplacez-les et redimensionnez-les avec des guides aimantés, choisissez forme (rectangle, coins arrondis, cercle) et contour (ligne, néon, dégradé, ombre). Dispositions toutes faites, plusieurs templates, changement de template en plein direct. |
 | **Chat unifié** | Les messages Twitch et Kick au même endroit, avec le nombre de spectateurs par plateforme et le total. |
 | **Contrôle du flux** | Indicateur Bon / Moyen / Mauvais sur chaque source et chaque live, images perdues, débit réel. |
 
@@ -84,8 +85,10 @@ image perdue, environ un cœur de processeur pour les trois encodeurs.
 | Fichier | Rôle |
 |---|---|
 | `server.py` | Serveur : sources, caméra virtuelle, son, lives, API de la régie |
+| `scenes.py` | Scènes : plusieurs sources dessinées sur le canevas d'un live, formes et contours |
 | `chat.py` | Chat et spectateurs Twitch et Kick |
 | `panel.html` | La régie (sur le PC, `localhost` uniquement) |
+| `editor.js`, `editor.css` | L'éditeur de scènes de la régie |
 | `index.html` | La page ouverte sur le téléphone ou sur l'autre PC |
 | `start.bat` | Installation et lancement |
 
@@ -96,4 +99,7 @@ image perdue, environ un cœur de processeur pour les trois encodeurs.
   peuvent casser si une plateforme les modifie.
 - Pour utiliser le son du téléphone comme micro dans un autre logiciel, il faut un câble audio virtuel comme
   [VB-CABLE](https://vb-audio.com/Cable/). Les lives, eux, reçoivent toujours le son.
-- Pas encore de scènes ni d'habillages : une seule source est à l'antenne à la fois.
+- Les scènes sont dessinées par le processeur : comptez environ un demi-cœur par live en 1080p avec deux sources
+  animées. Sans scène, un live coûte beaucoup moins (le recadrage est fait par `ffmpeg`).
+- La caméra virtuelle montre la source en direct, pas les scènes.
+- Pas d'images, de textes ni de volume par source dans les scènes pour l'instant.

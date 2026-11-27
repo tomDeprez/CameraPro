@@ -1,0 +1,226 @@
+"""Scenes: several sources drawn on one live's canvas, each with a shape and an outline.
+
+A layer places a source in a rectangle given as fractions of the canvas:
+{"source": 2, "x": 0.7, "y": 0.68, "w": 0.26, "h": 0.26, "fit": "fill",
+ "shape": "round", "style": "neon", "color": "#ff3d8b"}
+"""
+import numpy as np
+from av.video.reformatter import VideoReformatter
+
+SHAPES = ("rect", "round", "circle")
+STYLES = ("none", "line", "neon", "gradient", "shadow")
+HOT = ((124, 92, 255), (255, 61, 139), (255, 138, 61))  # the gradient outline: violet, pink, orange
+EMPTY = (36, 128, 128)  # dark grey shown where a layer's source is not connected
+
+
+def planes(buf, w, h):
+    """Y, U, V views of a flat I420 buffer."""
+    y, c = w * h, w * h // 4
+    return (
+        buf[:y].reshape(h, w),
+        buf[y : y + c].reshape(h // 2, w // 2),
+        buf[y + c :].reshape(h // 2, w // 2),
+    )
+
+
+def yuv(r, g, b):
+    """BT.601 studio-range Y, U, V of an RGB colour; works on numbers and on arrays."""
+    return (16 + (65.738 * r + 129.057 * g + 25.064 * b) / 256,
+            128 + (-37.945 * r - 74.494 * g + 112.439 * b) / 256,
+            128 + (112.439 * r - 94.154 * g - 18.285 * b) / 256)
+
+
+def even(value):
+    return int(value) // 2 * 2
+
+
+def frame_boxes(y0, y1, x0, x1, m):
+    """A frame of thickness m along the inside of a rectangle, as boxes, plus the middle left over."""
+    if not m:
+        return [], (y0, y1, x0, x1)
+    if 2 * m >= min(y1 - y0, x1 - x0):
+        return [(y0, y1, x0, x1)], None
+    return ([(y0, y0 + m, x0, x1), (y1 - m, y1, x0, x1), (y0 + m, y1 - m, x0, x0 + m), (y0 + m, y1 - m, x1 - m, x1)],
+            (y0 + m, y1 - m, x0 + m, x1 - m))
+
+
+def blend(dst, src, alpha):
+    """dst = src where alpha is 256, dst where it is 0; alpha is a uint16 array."""
+    dst[...] = (src * alpha + dst * (256 - alpha)) >> 8
+
+
+class Outline:
+    """Per-pixel coverage of one layer's shape and outline, computed once for a placement.
+
+    Only the pixels near the edges are stored: the middle of a layer is a plain copy.
+    """
+
+    def __init__(self, x, y, w, h, shape, style, color, cw, ch):
+        self.spec = (x, y, w, h, shape, style, color)
+        unit = max(2, even(round(min(cw, ch) * 0.006)))  # outline thickness follows the canvas size
+        radius = min(w, h) / 2 if shape == "circle" else min(w, h) * 0.08 if shape == "round" else 0
+        ring = unit if style in ("line", "neon", "gradient") else 0
+        halo = unit * 6 if style in ("neon", "shadow") else 0
+        rgb = tuple(int(color[i : i + 2], 16) for i in (1, 3, 5))
+
+        def distance(box, step):
+            """Signed distance in pixels (negative inside) from each pixel of a box to the shape."""
+            y0, y1, x0, x1 = box
+            ys = (np.arange(y0, y1, step) + step / 2)[:, None]
+            xs = (np.arange(x0, x1, step) + step / 2)[None, :]
+            qx = np.abs(xs - (x + w / 2)) - (w / 2 - radius)
+            qy = np.abs(ys - (y + h / 2)) - (h / 2 - radius)
+            d = np.hypot(np.maximum(qx, 0), np.maximum(qy, 0)) + np.minimum(np.maximum(qx, qy), 0) - radius
+            return d, xs, ys
+
+        def alpha(a):
+            return np.rint(np.clip(a, 0, 1) * 256).astype(np.uint16)
+
+        # The picture: only pixels near a rounded edge are partly covered.
+        boxes, self.core = frame_boxes(y, y + h, x, x + w, even(radius) + 2 if radius else 0)
+        self.soft = [(box, [alpha(0.5 - distance(box, step)[0]) for step in (1, 2)]) for box in boxes]
+
+        # The outline: a ring just inside the edge, a halo fading outside it.
+        self.decor = []
+        if ring or halo:
+            reach = even(halo + max(ring, radius)) + 2
+            for y0, y1, x0, x1 in frame_boxes(y - halo, y + h + halo, x - halo, x + w + halo, reach)[0]:
+                box = max(y0, 0), min(y1, ch), max(x0, 0), min(x1, cw)
+                if box[0] >= box[1] or box[2] >= box[3]:
+                    continue
+                alphas, colors = [], []
+                for step in (1, 2):
+                    d, xs, ys = distance(box, step)
+                    cover = np.clip(0.5 - d, 0, 1) * np.clip(d + ring + 0.5, 0, 1) if ring else 0
+                    if style == "neon":
+                        cover = np.maximum(cover, 0.75 * np.exp(-((np.maximum(d, 0) / (halo / 2.5)) ** 2)) * (d > 0))
+                    if style == "shadow":
+                        cover = 0.55 * np.exp(-((np.maximum(d, 0) / (halo / 2)) ** 2)) * (d > 0)
+                    alphas.append(alpha(cover))
+                    if style == "gradient":  # violet to pink to orange across the layer's diagonal
+                        t = np.clip(((xs - x) / w + (ys - y) / h) / 2, 0, 1) * 2
+                        first, second = np.clip(1 - t, 0, 1), np.clip(t - 1, 0, 1)
+                        mixed = [HOT[0][i] * first + HOT[2][i] * second + HOT[1][i] * (1 - first - second)
+                                 for i in range(3)]
+                        colors.append([np.rint(c).astype(np.uint16) for c in yuv(*mixed)])
+                    else:
+                        colors.append([round(c) for c in yuv(*((0, 0, 0) if style == "shadow" else rgb))])
+                self.decor.append((box, alphas, colors))
+
+
+class Compositor:
+    """Draws a scene onto one live's canvas. Not thread-safe: one per feeding thread."""
+
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+        self.scalers, self.scaled, self.outlines = {}, {}, {}
+        self.layers, self.frames, self.image = None, None, None
+
+    def render(self, layers, pictures):
+        """Flat I420 canvas; `pictures` maps a source id to (frame, the frame's own I420 pixels)."""
+        frames = [pictures[layer["source"]][0] if layer["source"] in pictures else None for layer in layers]
+        if layers is self.layers and len(frames) == len(self.frames) and all(
+                a is b for a, b in zip(frames, self.frames)):
+            return self.image  # nothing moved: sources that stand still cost nothing
+        out = np.zeros(self.w * self.h * 3 // 2, np.uint8)
+        out[self.w * self.h :] = 128
+        canvas = planes(out, self.w, self.h)
+        for index, layer in enumerate(layers):
+            self._draw(canvas, index, layer, pictures.get(layer["source"]))
+        self.layers, self.frames, self.image = layers, frames, out
+        return out
+
+    def _draw(self, canvas, index, layer, picture):
+        x, y = even(round(layer["x"] * self.w)), even(round(layer["y"] * self.h))
+        w = min(max(2, even(round(layer["w"] * self.w))), self.w - x)
+        h = min(max(2, even(round(layer["h"] * self.h))), self.h - y)
+        if w < 2 or h < 2:
+            return
+        spec = (x, y, w, h, layer["shape"], layer["style"], layer["color"])
+        outline = self.outlines.get(index)
+        if outline is None or outline.spec != spec:
+            outline = self.outlines[index] = Outline(*spec, self.w, self.h)
+        source = self._scaled(index, picture, w, h, layer["fit"]) if picture else None
+        for k, plane in enumerate(canvas):
+            s = 1 if k == 0 else 2
+
+            def part(box):
+                y0, y1, x0, x1 = box
+                dst = plane[y0 // s : y1 // s, x0 // s : x1 // s]
+                src = source[k][(y0 - y) // s : (y1 - y) // s, (x0 - x) // s : (x1 - x) // s] if source else EMPTY[k]
+                return dst, src
+
+            if outline.core:
+                dst, src = part(outline.core)
+                dst[...] = src
+            for box, alphas in outline.soft:
+                blend(*part(box), alphas[k > 0])
+            for (y0, y1, x0, x1), alphas, colors in outline.decor:
+                blend(plane[y0 // s : y1 // s, x0 // s : x1 // s], colors[k > 0][k] if isinstance(
+                    colors[k > 0][0], np.ndarray) else colors[0][k], alphas[k > 0])
+
+    def _scaled(self, index, picture, w, h, fit):
+        """Y, U, V of the source scaled to a w x h layer: cropped to cover it, or whole with bars."""
+        frame, native = picture
+        cached = self.scaled.get(index)
+        if cached and cached[0] is frame and cached[1] == (w, h, fit):
+            return cached[2]
+        scale = (max if fit == "fill" else min)(w / frame.width, h / frame.height)
+        sw, sh = max(2, even(round(frame.width * scale))), max(2, even(round(frame.height * scale)))
+        if fit == "fill":
+            sw, sh = max(sw, w), max(sh, h)
+        if (sw, sh) == (frame.width, frame.height):
+            pixels = native
+        else:
+            scaler = self.scalers.setdefault(index, VideoReformatter())
+            pixels = scaler.reformat(frame, sw, sh, "yuv420p").to_ndarray().reshape(-1)
+        source = planes(pixels, sw, sh)
+        cw, ch = min(sw, w), min(sh, h)  # the part in common, centred in both
+        sx, sy, dx, dy = even((sw - cw) / 2), even((sh - ch) / 2), even((w - cw) / 2), even((h - ch) / 2)
+        if (cw, ch) == (w, h):
+            result = [p[sy // k : (sy + h) // k, sx // k : (sx + w) // k] for p, k in zip(source, (1, 2, 2))]
+        else:  # "fit": bars inside the layer
+            bars = np.zeros(w * h * 3 // 2, np.uint8)
+            bars[w * h :] = 128
+            result = planes(bars, w, h)
+            for d, p, k in zip(result, source, (1, 2, 2)):
+                d[dy // k : (dy + ch) // k, dx // k : (dx + cw) // k] = p[sy // k : (sy + ch) // k, sx // k : (sx + cw) // k]
+        self.scaled[index] = frame, (w, h, fit), result
+        return result
+
+
+def clean_layers(raw):
+    """Layers received from the panel, validated; raises ValueError or TypeError on nonsense."""
+    layers = []
+    for item in list(raw)[:8]:
+        w, h = min(max(float(item["w"]), 0.05), 1), min(max(float(item["h"]), 0.05), 1)
+        color = str(item.get("color", "#ffffff")).lower()
+        if len(color) != 7 or color[0] != "#" or any(c not in "0123456789abcdef" for c in color[1:]):
+            color = "#ffffff"
+        layers.append({
+            "source": int(item["source"]),
+            "x": round(min(max(float(item["x"]), 0), 1 - w), 4), "y": round(min(max(float(item["y"]), 0), 1 - h), 4),
+            "w": round(w, 4), "h": round(h, 4),
+            "fit": "fit" if item.get("fit") == "fit" else "fill",
+            "shape": item.get("shape") if item.get("shape") in SHAPES else "rect",
+            "style": item.get("style") if item.get("style") in STYLES else "none",
+            "color": color,
+        })
+    return layers
+
+
+def _selfcheck():
+    import av
+
+    white = av.VideoFrame.from_ndarray(np.full((360, 640, 3), 255, np.uint8), "rgb24").reformat(format="yuv420p")
+    pictures = {1: (white, white.to_ndarray().reshape(-1))}
+    scene = clean_layers([{"source": 1, "x": 0.25, "y": 0.25, "w": 0.5, "h": 0.5, "shape": "circle", "style": "line",
+                           "color": "#FF0000"}, {"source": 7, "x": 0, "y": 0, "w": 0.1, "h": 0.1}])
+    y, u, v = planes(Compositor(640, 360).render(scene, pictures), 640, 360)
+    assert y[180, 320] > 200, "picture in the middle of the circle"
+    assert y[92, 162] == 0, "corner of the layer's box is outside the circle: canvas shows through"
+    assert v[90, 80] > 200, "red ring on the shape's left edge"
+    assert y[10, 10] == EMPTY[0], "a layer whose source is missing is a grey box"
+
+
+_selfcheck()
