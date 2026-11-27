@@ -10,6 +10,10 @@
   #share { position: fixed; left: 50%; top: 45%; transform: translate(-50%, -50%); border: 0; border-radius: 18px; padding: 22px 34px;
            font: 700 20px/1.2 inherit; color: #fff; background: linear-gradient(100deg, #7c5cff, #ff3d8b 60%, #ff8a3d);
            cursor: pointer; }
+  #nosound { position: fixed; left: 50%; top: 42%; transform: translate(-50%, -50%); width: min(520px, 90vw); padding: 22px 24px;
+             border-radius: 18px; background: #1b0d16; border: 1px solid #ffb23d; }
+  #nosound p { margin: 0 0 12px; }
+  #nosound button { font: inherit; font-weight: 700; color: #07060d; background: #ffb23d; border: 0; border-radius: 12px; padding: 12px 18px; cursor: pointer; }
   #bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
          padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); background: rgba(7, 6, 13, .72); backdrop-filter: blur(14px); }
   #status { flex: 1 1 100%; font-variant-numeric: tabular-nums; }
@@ -24,6 +28,12 @@
 <body>
 <video id="video" playsinline muted autoplay></video>
 <button id="share" type="button" hidden>Partager mon écran</button>
+<div id="nosound" role="alert" hidden>
+  <p><b>L'image est partagée, mais pas le son de ce PC.</b></p>
+  <p>Dans la fenêtre de partage, choisissez l'onglet <b>Écran entier</b>, puis cochez <b>Partager aussi l'audio du système</b>
+     avant de cliquer sur Partager. Le partage d'une seule fenêtre ne donne pas le son.</p>
+  <button id="reshare" type="button">Partager à nouveau, avec le son</button>
+</div>
 <div id="bar">
   <div id="status" role="status" aria-live="polite"><span id="tally"></span><span id="text">Connexion au PC…</span></div>
   <button id="flip" type="button">Changer de caméra</button>
@@ -32,6 +42,7 @@
 <script>
 const video = document.getElementById('video');
 const shareButton = document.getElementById('share');
+const noSound = document.getElementById('nosound');
 const flipButton = document.getElementById('flip');
 const micButton = document.getElementById('mic');
 const tally = document.getElementById('tally');
@@ -142,6 +153,7 @@ async function start(clicked) {
   const screen = config.kind === 'screen';
   flipButton.hidden = micButton.hidden = screen;
   shareButton.hidden = !screen;
+  noSound.hidden = true;
   if (screen) {
     setSound(null);
     if (!window.MediaStreamTrackProcessor) { shareButton.hidden = true; say('Partage d\'écran : ouvrez ce lien dans Chrome ou Edge.'); return; }
@@ -152,8 +164,9 @@ async function start(clicked) {
   try {
     captured = screen
       ? await navigator.mediaDevices.getDisplayMedia({
-          video: picture, systemAudio: 'include',
-          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+          // "monitor" opens the picker on the whole-screen tab: the only one that offers this PC's sound
+          video: { ...picture, displaySurface: 'monitor' }, systemAudio: 'include',
+          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false },
         })
       : await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, ...picture } });
   } catch (error) {
@@ -178,7 +191,7 @@ async function start(clicked) {
     const track = stream.getVideoTracks()[0];
     track.onended = () => start(false);  // sharing stopped from the browser: offer the button again
     if (stream.getAudioTracks().length) setSound(new MediaStream(stream.getAudioTracks()));
-    else soundNote = 'son du PC non partagé (cochez « Partager l\'audio » dans la fenêtre de partage)';
+    else { soundNote = 'son de ce PC non partagé'; noSound.hidden = false; }
     pumpTrack(mine, track);
   } else {
     video.srcObject = stream;
@@ -227,7 +240,8 @@ async function setSound(source) {
       };
       context.createMediaStreamSource(source).connect(node);
       node.connect(context.destination);  // the node writes silence; connecting it keeps it running
-      if (context.state !== 'running') soundNote = 'touchez l\'écran pour activer le son';
+      if (context.state !== 'running') await context.resume().catch(() => {});  // allowed once the page was clicked
+      if (context.state !== 'running') soundNote = 'cliquez dans cette page pour activer le son';
     } catch (error) {
       closeSound();
       soundNote = 'son indisponible (' + error.message + ')';
@@ -260,7 +274,7 @@ if (!window.VideoEncoder || !video.requestVideoFrameCallback) {
     facing = facing === 'environment' ? 'user' : 'environment';
     if (config) start(false);
   };
-  shareButton.onclick = () => start(true);
+  shareButton.onclick = document.getElementById('reshare').onclick = () => start(true);
   micButton.onclick = () => setMic(!sound);
   // Browsers only let sound start after a touch.
   document.addEventListener('pointerdown', () => {

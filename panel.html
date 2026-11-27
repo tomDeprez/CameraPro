@@ -546,12 +546,13 @@ function renderCameras(s) {
     const item = list.querySelector(`[data-id="${c.id}"]`);
     item.classList.toggle('live', c.live);
     item.querySelector('.take').setAttribute('aria-pressed', String(c.live));
-    item.querySelector('.lamp').className = 'lamp ' + (c.connected ? (c.live ? c.health : 'good') : '');
+    item.querySelector('.lamp').className = 'lamp ' + (c.connected ? (c.on_air ? c.health : 'good') : '');
     item.querySelector('.label').textContent = sourceName(c);
     const format = `${c.width} × ${c.height}, ${c.fps} images/s`;
     item.querySelector('.what').textContent = !c.connected
       ? (c.live ? `En direct, mais aucun appareil connecté. ${format}` : `Aucun appareil connecté. ${format}`)
-      : c.live ? `En direct, ${c.sent_fps} images/s, ${c.mbit} Mbit/s${c.mic ? ', son actif' : ''}`
+      : c.live ? `En direct, ${c.sent_fps} images/s, ${c.mbit} Mbit/s, ${c.mic ? 'son reçu' : 'pas de son'}`
+      : c.on_air ? `Dans la scène à l'antenne, ${c.sent_fps} images/s, ${c.mbit} Mbit/s, ${c.mic ? 'son reçu' : 'pas de son'}`
       : `Prête, ${format}. Cliquez pour passer en direct`;
   }
 }
