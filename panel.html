@@ -69,7 +69,7 @@
   #glow { position: absolute; left: -5%; top: -6%; width: 110%; height: 112%; filter: blur(64px) saturate(1.9); opacity: .6; pointer-events: none; }
   .screen { position: relative; border-radius: 22px; overflow: hidden; background: #000; border: 1px solid var(--edge-strong); box-shadow: 0 30px 80px -30px #000; transition: box-shadow .4s, border-color .4s; }
   .screen.onair { border-color: var(--bad); box-shadow: 0 0 0 1px var(--bad), 0 0 60px -6px rgba(255, 64, 87, .7); }
-  .screen img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; }
+  .screen img { display: block; width: 100%; max-height: 76vh; aspect-ratio: 16 / 9; object-fit: contain; }
   .hud { position: absolute; left: 16px; right: 34px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; pointer-events: none; }
   .hud.top { top: 16px; } .hud.bottom { bottom: 16px; }
   .chip { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 99px; background: rgba(7, 6, 13, .62); backdrop-filter: blur(14px); border: 1px solid var(--edge); font-size: 13px; }
@@ -442,18 +442,23 @@ function renderMonitor(s) {
     ? [chip(`${s.source[0]} × ${s.source[1]}`), chip(`${live.sent_fps} images/s`), chip(`${live.mbit} Mbit/s`),
        ...(live.dropped ? [chip(`${live.dropped} images perdues`)] : [])]
     : [chip('Aucune image : ouvrez le lien d\'une source sur un téléphone ou un autre ordinateur')]));
-  // A live's picture keeps the monitor's 16:9 box (a vertical one is shown whole, with bars).
-  $('monitor').style.aspectRatio = view ? '16 / 9' : `${s.settings.width} / ${s.settings.height}`;
+  // The monitor takes the shape of what it shows; a vertical picture is as tall as the window allows.
+  const shown = s.streams.find(x => x.id === view);
+  const shape = shown ? [shown.width, shown.height]
+    : view === 'source' && live && s.source ? s.source : [s.settings.width, s.settings.height];
+  $('monitor').style.aspectRatio = `${shape[0]} / ${shape[1]}`;
   renderAntenna(s);
   const percent = Math.round(Math.min(1, s.audio.level * 1.15) * 100);
   $('meter').firstElementChild.style.height = percent + '%';
   $('meter').setAttribute('aria-valuenow', percent);
 }
 
-// What the monitor shows: 0 = the virtual camera, otherwise the id of a live (its real picture, scenes included).
-let view = 0;
-try { view = Number(localStorage.getItem('view')) || 0; } catch (error) { /* private browsing */ }
-const monitorUrl = () => view ? `/preview?stream=${view}` : '/preview';
+// What the monitor shows: 'source' (the live source's own picture, in its own shape), 'camera'
+// (the virtual camera) or the id of a live (what it really sends, scenes included).
+let view = 'source';
+try { view = localStorage.getItem('view') || 'source'; } catch (error) { /* private browsing */ }
+if (!['source', 'camera'].includes(view)) view = Number(view) || 'source';
+const monitorUrl = () => view === 'source' ? '/preview?source=1' : view === 'camera' ? '/preview' : `/preview?stream=${view}`;
 
 function setView(id) {
   view = id;
@@ -465,7 +470,7 @@ function setView(id) {
 
 // The two choices made while live: which template the lives send, and which output the monitor shows.
 function renderAntenna(s) {
-  if (view && !s.streams.some(x => x.id === view)) { setView(0); return; }
+  if (typeof view === 'number' && !s.streams.some(x => x.id === view)) { setView('source'); return; }
   const key = JSON.stringify([s.templates.map(t => [t.id, t.name]), s.template, s.streams.map(x => [x.id, x.name]), view]);
   if ($('air-choices').dataset.key === key) return;
   $('air-choices').dataset.key = key;
@@ -479,7 +484,8 @@ function renderAntenna(s) {
     ...s.templates.map(t => choice(t.name, t.id === s.template, () => call('POST', `/api/templates/${t.id}/air`), 'air')),
     ...(s.templates.length ? [] : [el('span', 'hint', 'Créez un template dans Scènes, plus bas, pour le choisir ici.')]));
   $('view-choices').replaceChildren(
-    choice('Caméra virtuelle', !view, () => setView(0)),
+    choice('Source en direct', view === 'source', () => setView('source')),
+    choice('Caméra virtuelle', view === 'camera', () => setView('camera')),
     ...s.streams.map(x => choice(x.name, x.id === view, () => setView(x.id))));
 }
 

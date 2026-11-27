@@ -758,17 +758,32 @@ async def qr_code(request):
     return web.Response(body=out.getvalue(), content_type="image/svg+xml")
 
 
-def jpeg(image, w, h, width=1280):
+PREVIEW_SIDE = 1280  # longer side of the pictures shown on the panel's monitor
+_jpegs = {}  # slot -> (picture, its JPEG): several viewers of one picture share a single encode
+
+
+def jpeg(slot, image, w, h, side=PREVIEW_SIDE):
+    """JPEG of a flat I420 picture, its longer side reduced to `side`; `slot` names what is being shown."""
+    hit = _jpegs.get(slot)
+    if hit and hit[0] is image:
+        return hit[1]
+    shrink = min(1, side / max(w, h))
     frame = av.VideoFrame.from_ndarray(image.reshape(h * 3 // 2, w), "yuv420p")
-    frame = frame.reformat(width, width * h // w // 2 * 2, "yuvj420p", interpolation="BILINEAR")
+    frame = frame.reformat(even(w * shrink), even(h * shrink), "yuvj420p", interpolation="BICUBIC")
     ctx = av.CodecContext.create("mjpeg", "w")
     ctx.width, ctx.height, ctx.pix_fmt, ctx.time_base = frame.width, frame.height, "yuvj420p", Fraction(1, 25)
-    ctx.bit_rate, ctx.options = 30_000_000, {"qmin": "2", "qmax": "5"}  # sharp: it is how the picture gets judged
-    return b"".join(bytes(packet) for packet in ctx.encode(frame) + ctx.encode(None))
+    ctx.bit_rate, ctx.options = 40_000_000, {"qmin": "2", "qmax": "4"}  # sharp: it is how the picture gets judged
+    data = b"".join(bytes(packet) for packet in ctx.encode(frame) + ctx.encode(None))
+    _jpegs[slot] = image, data
+    return data
 
 
 async def preview(request):
-    """MJPEG for the panel's monitor: the virtual camera, or with ?stream=<id> what that live sends."""
+    """MJPEG for the panel's monitor.
+
+    ?source=1: the live source's own picture, in its own shape. ?stream=<id>: what that live
+    sends. Otherwise: the virtual camera.
+    """
     studio, loop, seen = request.app[STUDIO], asyncio.get_running_loop(), None
     conf = next((c for c in studio.settings["streams"] if str(c["id"]) == request.query.get("stream")), None)
     response = web.StreamResponse(headers={
@@ -777,30 +792,40 @@ async def preview(request):
     if conf:
         # The live's own picture (its scene in the template on air, transitions included), drawn
         # here at reduced size: it shows what the live sends, or would send, whether it runs or not.
-        shrink = 960 / max(conf["width"], conf["height"])
+        shrink = min(1, PREVIEW_SIDE / max(conf["width"], conf["height"]))
         w, h = even(conf["width"] * shrink), even(conf["height"] * shrink)
         compositor = Compositor(w, h)
         whole = [{"source": 0, "x": 0, "y": 0, "w": 1, "h": 1, "fit": conf["fit"],
                   "shape": "rect", "style": "none", "color": "#ffffff"}]
-    with contextlib.suppress(ConnectionError):
+    # Each viewer of a live draws it with its own compositor, so its pictures get their own slot.
+    slot = f"stream {id(request)}" if conf else None
+    try:
         while True:
+            s = studio.settings
             if conf:
-                template, s = studio.template(), studio.settings
+                template = studio.template()
                 layers = template["scenes"].get(str(conf["id"])) if template else None
                 if not layers:
                     whole[0]["source"], layers = s["live"], whole
                 pictures = {cam: phone.picture for cam, phone in list(studio.phones.items()) if phone.picture}
                 change = s["transition"], round(s["transition_ms"] / 50)  # this loop runs 20 times a second
                 image = await loop.run_in_executor(None, compositor.render, layers, pictures, s["template"], change)
-                current = image, w, h, w
+                current = slot, image, w, h
+            elif "source" in request.query and s["live"] in studio.phones and studio.phones[s["live"]].picture:
+                frame, native = studio.phones[s["live"]].picture
+                current = "source", native, frame.width, frame.height
             else:
-                current = studio.output.frame
-            if current[0] is not seen:
-                seen = current[0]
+                current = "camera", *studio.output.frame
+            if current[1] is not seen:
+                seen = current[1]
                 data = await loop.run_in_executor(None, jpeg, *current)
                 await response.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n"
                                      % len(data) + data + b"\r\n")
             await asyncio.sleep(0.05 if conf else 0.04)
+    except ConnectionError:
+        pass  # the panel closed or changed what it shows
+    finally:
+        _jpegs.pop(slot, None)
     return response
 
 
@@ -815,7 +840,8 @@ async def thumbs(request):
                 picture = phone.picture
                 if picture and seen.get(cam) is not picture[0] and cam < 256:
                     seen[cam] = picture[0]
-                    data = await loop.run_in_executor(None, jpeg, picture[1], picture[0].width, picture[0].height, 320)
+                    data = await loop.run_in_executor(
+                        None, jpeg, f"thumb {cam}", picture[1], picture[0].width, picture[0].height, 640)
                     await ws.send_bytes(bytes([cam]) + data)
             try:  # doubles as the pause between rounds and as the way to notice the page left
                 if (await ws.receive(timeout=0.15)).type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED):
