@@ -1,13 +1,16 @@
-// Scene editor: pick a template on the side, drag sources onto each live's canvas, move and
-// resize them with snapping, pick shapes and outlines. Every change is saved at once and can be undone.
+// Scene editor, the workshop: pick a template on the side, drag sources onto each live's canvas,
+// move and resize them with snapping, pick shapes and outlines. Changes stay here, undoable, until
+// "Enregistrer": only then do the lives that use the template change. Which template is sent is
+// chosen above, under the monitor.
 // Uses the panel's helpers ($, el, button, call, sync, notify, render, BRANDS, busy, sourceName).
 
 const SNAP = 0.012;  // a dragged edge sticks to a guide within 1.2 % of the canvas
 const MIN = 0.05;    // smallest layer side, as a fraction of the canvas
 let editId = 0;      // template shown in the editor (not necessarily the one on air)
 let draft = null;    // its scenes, edited locally: {live id: [layers]}
-let baseline = '';   // the draft as last saved or loaded, as JSON: what "undo" goes back to
-let pending = 0;     // saves in flight: the server's copy is older than the draft until they land
+let baseline = '';   // the draft before the next change, as JSON: what "undo" goes back to
+let pending = 0;     // requests in flight, for the status line
+const drafts = {};   // template id -> scenes changed here and not saved yet
 let dragging = false;
 let selected = null; // {stream, index}
 let activeBoard = 0; // live that receives a source clicked in the palette
@@ -56,26 +59,33 @@ const modelScenes = model => Object.fromEntries(state.streams.map(x => {
 }));
 
 function showSaved() {
-  $('saved').textContent = pending ? 'Enregistrement…' : draft ? 'Tout est enregistré' : '';
+  const unsaved = Boolean(drafts[editId]);
+  $('saved').textContent = pending ? 'Enregistrement…' : unsaved ? 'Modifications non enregistrées' : draft ? 'Template enregistré' : '';
+  $('saved').classList.toggle('unsaved', unsaved && !pending);
+  $('save').disabled = !unsaved || pending > 0;
 }
 
+// Sends a change to the server and shows the state it answers with. Returns whether it worked.
 async function save(path, body, method = 'POST') {
+  let ok = false;
   pending++;
   showSaved();
   try {
     const response = await fetch(path, { method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
+    ok = response.ok;
     pending--;
-    if (response.ok) render(await response.json()); else notify(await response.text());
+    if (ok) render(await response.json()); else notify(await response.text());
   } catch (error) {
     pending--;
     notify('CameraPro ne répond plus : relancez start.bat.');
   }
   showSaved();
+  return ok;
 }
 
 const stack = () => stacks[editId] = stacks[editId] || { undo: [], redo: [] };
 
-// Draw the draft and save it. Each change becomes one step of the undo history.
+// Draw the changed draft and keep it as unsaved work. Each change is one step of the undo history.
 function commit(history = true) {
   const now = JSON.stringify(draft);
   if (history && now !== baseline) {
@@ -84,11 +94,27 @@ function commit(history = true) {
     stack().redo.length = 0;
   }
   baseline = now;
+  drafts[editId] = draft;
   boardsKey = railKey = '';
+  renderRail(state);
   renderBoards(state);
   renderToolbar(state);
   renderHistory();
-  return save(`/api/templates/${editId}`, { scenes: draft });
+  showSaved();
+}
+
+// "Enregistrer": the template's scenes go to the server; lives using it change now.
+async function saveTemplate() {
+  if (!draft || !drafts[editId]) return;
+  const id = editId, scenes = draft;
+  delete drafts[id];  // so the answer's copy becomes the draft
+  if (!await save(`/api/templates/${id}`, { scenes })) drafts[id] = scenes;
+  railKey = '';
+  renderRail(state);
+  showSaved();
+  $('saved').classList.remove('flash');
+  void $('saved').offsetWidth;  // restart the animation
+  $('saved').classList.add('flash');
 }
 
 function travel(from, to) {
@@ -138,7 +164,7 @@ function minis(scenes) {
 
 // The side list: saved templates (click to open, one click to put on air) and models to start from.
 function renderRail(s) {
-  const key = JSON.stringify([s.templates, s.template, editId, s.streams.map(x => [x.id, x.width, x.height]), s.cameras.map(c => [c.id, c.kind])]);
+  const key = JSON.stringify([s.templates, s.template, editId, drafts, s.streams.map(x => [x.id, x.width, x.height]), s.cameras.map(c => [c.id, c.kind])]);
   if (key === railKey) return;
   railKey = key;
   const rail = $('rail');
@@ -146,10 +172,10 @@ function renderRail(s) {
     const card = el('div', 'tpl' + (t.id === editId ? ' current' : '') + (t.id === s.template ? ' air' : ''));
     const open = button('open', undefined, () => { editId = t.id; selected = null; render(state); });
     open.setAttribute('aria-pressed', String(t.id === editId));
-    open.append(minis(t.scenes), el('b', '', t.name));
-    card.append(open, t.id === s.template
-      ? el('span', 'on-air', 'À l\'antenne')
-      : button('ghost go-air', 'Mettre à l\'antenne', () => save(`/api/templates/${t.id}/air`)));
+    open.append(minis(drafts[t.id] || t.scenes), el('b', '', t.name));
+    card.append(open);
+    if (t.id === s.template) card.append(el('span', 'on-air', 'À l\'antenne'));
+    if (drafts[t.id]) card.append(el('span', 'note', 'Modifications non enregistrées'));
     return card;
   });
   const models = MODELS.map(model => {
@@ -162,9 +188,7 @@ function renderRail(s) {
     ...(cards.length ? cards : [el('p', 'note', 'Aucun pour l\'instant. Choisissez un modèle ci-dessous : il devient un template à vous, modifiable.')]),
     el('h3', '', 'Modèles prêts à l\'emploi'), ...models);
   const has = s.templates.some(t => t.id === editId);
-  $('air').hidden = $('rename').hidden = $('remove').hidden = $('undo').hidden = $('redo').hidden = !has;
-  $('air').classList.toggle('stop', editId === s.template);
-  $('air').textContent = editId === s.template ? 'Retirer de l\'antenne' : 'Passer à l\'antenne';
+  $('save').hidden = $('rename').hidden = $('remove').hidden = $('undo').hidden = $('redo').hidden = !has;
 }
 
 function renderPalette(s) {
@@ -177,7 +201,7 @@ function renderPalette(s) {
     chip.draggable = true;
     chip.ondragstart = event => event.dataTransfer.setData('text/plain', String(c.id));
     return chip;
-  }), el('span', '', 'Suppr : retirer le calque. Ctrl+Z : annuler. Double-clic : plein canevas. Maj en redimensionnant : proportions gardées.'));
+  }), el('span', '', 'Suppr : retirer le calque. Ctrl+Z : annuler. Ctrl+S : enregistrer. Double-clic : plein canevas. Maj en redimensionnant : proportions gardées.'));
 }
 
 function addLayer(streamId, source, at) {
@@ -318,11 +342,8 @@ document.addEventListener('keydown', event => {
   const mod = event.ctrlKey || event.metaKey, key = event.key.toLowerCase();
   if (mod && key === 'z' && !event.shiftKey) undo();
   else if (mod && (key === 'y' || key === 'z')) redo();
-  else if (mod && key === 's') {  // nothing to do: every change is saved as it is made
-    $('saved').classList.remove('flash');
-    void $('saved').offsetWidth;
-    $('saved').classList.add('flash');
-  } else if (selected && !mod) {
+  else if (mod && key === 's') saveTemplate();
+  else if (selected && !mod) {
     const layers = draft[selected.stream], l = layers[selected.index];
     const step = event.shiftKey ? 0.02 : 0.005;
     const moves = { arrowleft: [-step, 0], arrowright: [step, 0], arrowup: [0, -step], arrowdown: [0, step] };
@@ -440,8 +461,9 @@ function renderToolbar(s) {
 function renderEditor(s) {
   if (!s.templates.some(t => t.id === editId)) editId = s.template || (s.templates[0] ? s.templates[0].id : 0);
   const template = s.templates.find(t => t.id === editId);
-  if (!dragging && !pending) {
-    draft = template ? structuredClone(template.scenes) : null;
+  for (const id of Object.keys(drafts)) if (!s.templates.some(t => t.id === Number(id))) delete drafts[id];
+  if (!dragging) {  // unsaved work wins over the server's copy
+    draft = template ? drafts[editId] || structuredClone(template.scenes) : null;
     baseline = JSON.stringify(draft);
   }
   if (selected && !(draft && draft[selected.stream] && draft[selected.stream][selected.index])) selected = null;
@@ -481,10 +503,13 @@ $('layer-delete').onclick = () => changeLayer((l, layers) => { layers.splice(sel
 
 $('undo').onclick = undo;
 $('redo').onclick = redo;
-$('air').onclick = () => save(`/api/templates/${editId === state.template ? 0 : editId}/air`);
+$('save').onclick = saveTemplate;
+// Leaving the page would lose unsaved templates: let the browser ask first.
+window.addEventListener('beforeunload', event => { if (Object.keys(drafts).length) event.preventDefault(); });
 $('remove').onclick = async () => {
   await save(`/api/templates/${editId}`, undefined, 'DELETE');
   delete stacks[editId];
+  delete drafts[editId];
   editId = 0;
   render(state);
 };

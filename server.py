@@ -39,9 +39,9 @@ from aiohttp import WSMsgType, web
 from av.video.reformatter import VideoReformatter
 
 from chat import Chat
-from scenes import TRANSITIONS, Compositor, clean_layers, planes
+from scenes import TRANSITIONS, Compositor, clean_layers, even, planes
 
-VERSION = "1.0.0"  # also read by build.py; a release is tagged "v" + this
+VERSION = "1.0.1"  # also read by build.py; a release is tagged "v" + this
 RELEASES = "https://api.github.com/repos/tomDeprez/CameraPro/releases/latest"
 FROZEN = getattr(sys, "frozen", False)  # True in the installed program (PyInstaller), False when run from source
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))  # the pages and scripts served to browsers
@@ -450,7 +450,10 @@ class Stream:
         code = self.proc.wait()
         self.errors.join(timeout=1)
         if self.state != "stopped":
-            self.state, self.error = "error", self.last_error or f"ffmpeg s'est arrêté (code {code})."
+            # ffmpeg's last line is often just "I/O error": say what that means for a live.
+            detail = self.last_error or f"ffmpeg s'est arrêté (code {code})."
+            self.state, self.error = "error", ("La plateforme a refusé ou coupé la connexion : vérifiez l'adresse du "
+                                               f"serveur et la clé de stream. ({detail})")
 
 
 class Phone:
@@ -765,20 +768,39 @@ def jpeg(image, w, h, width=1280):
 
 
 async def preview(request):
-    """Program picture as 720p MJPEG, up to 25 frames a second, for the panel's monitor."""
+    """MJPEG for the panel's monitor: the virtual camera, or with ?stream=<id> what that live sends."""
     studio, loop, seen = request.app[STUDIO], asyncio.get_running_loop(), None
+    conf = next((c for c in studio.settings["streams"] if str(c["id"]) == request.query.get("stream")), None)
     response = web.StreamResponse(headers={
         "Content-Type": "multipart/x-mixed-replace; boundary=frame", "Cache-Control": "no-store"})
     await response.prepare(request)
+    if conf:
+        # The live's own picture (its scene in the template on air, transitions included), drawn
+        # here at reduced size: it shows what the live sends, or would send, whether it runs or not.
+        shrink = 960 / max(conf["width"], conf["height"])
+        w, h = even(conf["width"] * shrink), even(conf["height"] * shrink)
+        compositor = Compositor(w, h)
+        whole = [{"source": 0, "x": 0, "y": 0, "w": 1, "h": 1, "fit": conf["fit"],
+                  "shape": "rect", "style": "none", "color": "#ffffff"}]
     with contextlib.suppress(ConnectionError):
         while True:
-            current = studio.output.frame
+            if conf:
+                template, s = studio.template(), studio.settings
+                layers = template["scenes"].get(str(conf["id"])) if template else None
+                if not layers:
+                    whole[0]["source"], layers = s["live"], whole
+                pictures = {cam: phone.picture for cam, phone in list(studio.phones.items()) if phone.picture}
+                change = s["transition"], round(s["transition_ms"] / 50)  # this loop runs 20 times a second
+                image = await loop.run_in_executor(None, compositor.render, layers, pictures, s["template"], change)
+                current = image, w, h, w
+            else:
+                current = studio.output.frame
             if current[0] is not seen:
                 seen = current[0]
                 data = await loop.run_in_executor(None, jpeg, *current)
                 await response.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n"
                                      % len(data) + data + b"\r\n")
-            await asyncio.sleep(0.04)
+            await asyncio.sleep(0.05 if conf else 0.04)
     return response
 
 
@@ -867,6 +889,11 @@ async def set_stream(request):
     url = str(body.get("url", conf["url"])).strip()
     if url and not url.startswith(("rtmp://", "rtmps://")):
         raise web.HTTPBadRequest(text="L'URL du serveur doit commencer par rtmp:// ou rtmps://")
+    # A stream key pasted here would be sent as a host name to the DNS: refuse anything that is not a server.
+    host = url.split("//", 1)[-1].split("/", 1)[0].split(":", 1)[0]
+    if url and "." not in host and host != "localhost":
+        raise web.HTTPBadRequest(text="Ce champ attend l'adresse du serveur (pour Twitch : rtmp://live.twitch.tv/app), "
+                                      "pas la clé. Collez la clé dans « Clé de stream ».")
     try:
         width, height, fps, kbps = (int(body.get(k, conf[k])) for k in ("width", "height", "fps", "kbps"))
     except (TypeError, ValueError):

@@ -4,9 +4,9 @@
 .scenes-head h2 { margin: 0 6px 0 0; }
 .scenes-head .ghost { height: 38px; }
 .scenes-head .ghost:disabled { opacity: .4; cursor: default; }
-.scenes-head .inline { display: flex; align-items: center; gap: 8px; font-size: 13px; }
-.scenes-head .inline select { width: auto; height: 38px; }
 #saved { flex: 1; min-width: 150px; color: var(--soft); font-size: 13px; }
+#saved.unsaved { color: var(--medium); font-weight: 700; }
+.scenes-head .cta:disabled { opacity: .45; cursor: default; box-shadow: none; transform: none; filter: none; }
 #saved.flash { animation: saved 1.2s ease-out; }
 @keyframes saved { 0% { color: var(--good); } }
 

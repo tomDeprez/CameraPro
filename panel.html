@@ -80,6 +80,16 @@
   .vu { position: absolute; right: 12px; top: 16px; bottom: 16px; width: 8px; border-radius: 99px; background: rgba(7, 6, 13, .62); overflow: hidden; display: flex; align-items: flex-end; }
   .vu i { display: block; width: 100%; height: 0; border-radius: 99px; background: linear-gradient(0deg, var(--good), var(--medium) 78%, var(--bad)); background-size: 100% 400px; background-position: bottom; transition: height .3s ease-out; }
 
+  .antenna { margin-top: 16px; padding: 14px 16px; display: grid; gap: 12px; }
+  .antenna-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  .antenna-label { font: 700 12px/1.3 var(--display); color: var(--soft); min-width: 190px; }
+  .choices { display: flex; flex-wrap: wrap; gap: 8px; flex: 1; }
+  .choice { height: 38px; padding: 0 16px; border-radius: 99px; border: 1px solid var(--edge); background: var(--glass); color: var(--soft); transition: border-color .15s, color .15s; }
+  .choice:hover { border-color: var(--edge-strong); color: var(--text); }
+  .choice[aria-pressed="true"] { background: var(--hot); border-color: transparent; color: #fff; font-weight: 700; }
+  .choice.air[aria-pressed="true"] { background: var(--bad); }
+  .inline { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--soft); }
+  .inline select { width: auto; height: 38px; }
   .cams { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 18px; }
   .cam { position: relative; flex: 1 1 210px; max-width: 300px; border-radius: 18px; background: var(--glass); border: 1px solid var(--edge); transition: border-color .2s, box-shadow .2s, transform .15s; }
   .cam:hover { border-color: var(--edge-strong); transform: translateY(-2px); }
@@ -179,10 +189,31 @@
       <div class="monitor">
         <canvas id="glow" width="32" height="18" aria-hidden="true"></canvas>
         <div class="screen" id="screen">
-          <img id="monitor" src="/preview" alt="Image envoyée à la caméra virtuelle et aux lives">
+          <img id="monitor" alt="Image envoyée à la caméra virtuelle, ou au live choisi sous l'écran">
           <div class="hud top" id="hud-top"></div>
           <div class="hud bottom" id="hud-bottom"></div>
           <div class="vu" role="meter" aria-label="Niveau du micro" aria-valuemin="0" aria-valuemax="100" id="meter"><i></i></div>
+        </div>
+      </div>
+      <div class="antenna panel">
+        <div class="antenna-row">
+          <span class="antenna-label" id="air-label">Template envoyé aux lives</span>
+          <div class="choices" id="air-choices" role="group" aria-labelledby="air-label"></div>
+        </div>
+        <div class="antenna-row">
+          <span class="antenna-label" id="view-label">Rendu affiché ci-dessus</span>
+          <div class="choices" id="view-choices" role="group" aria-labelledby="view-label"></div>
+          <label class="inline">Transition
+            <select id="transition">
+              <option value="cut">Coupe franche</option><option value="fade">Fondu</option><option value="slide">Glissement</option>
+              <option value="wipe">Volet</option><option value="dip">Fondu au noir</option>
+            </select>
+          </label>
+          <label class="inline">Durée
+            <select id="transition-ms">
+              <option value="300">0,3 s</option><option value="500">0,5 s</option><option value="800">0,8 s</option><option value="1200">1,2 s</option>
+            </select>
+          </label>
         </div>
       </div>
       <ul class="cams" id="cams" aria-label="Caméras"></ul>
@@ -203,20 +234,9 @@
         <button class="ghost" id="undo" type="button" hidden>Annuler</button>
         <button class="ghost" id="redo" type="button" hidden>Rétablir</button>
         <span id="saved" role="status"></span>
-        <label class="inline">Transition
-          <select id="transition">
-            <option value="cut">Coupe franche</option><option value="fade">Fondu</option><option value="slide">Glissement</option>
-            <option value="wipe">Volet</option><option value="dip">Fondu au noir</option>
-          </select>
-        </label>
-        <label class="inline">Durée
-          <select id="transition-ms">
-            <option value="300">0,3 s</option><option value="500">0,5 s</option><option value="800">0,8 s</option><option value="1200">1,2 s</option>
-          </select>
-        </label>
         <button class="ghost" id="rename" type="button" hidden>Renommer</button>
         <button class="ghost" id="remove" type="button" hidden>Supprimer ce template</button>
-        <button class="cta" id="air" type="button" hidden>Passer à l'antenne</button>
+        <button class="cta" id="save" type="button" hidden>Enregistrer le template</button>
       </div>
       <div class="editor">
       <aside class="rail" id="rail" aria-label="Templates"></aside>
@@ -422,10 +442,45 @@ function renderMonitor(s) {
     ? [chip(`${s.source[0]} × ${s.source[1]}`), chip(`${live.sent_fps} images/s`), chip(`${live.mbit} Mbit/s`),
        ...(live.dropped ? [chip(`${live.dropped} images perdues`)] : [])]
     : [chip('Aucune image : ouvrez le lien d\'une source sur un téléphone ou un autre ordinateur')]));
-  $('monitor').style.aspectRatio = `${s.settings.width} / ${s.settings.height}`;
+  // A live's picture keeps the monitor's 16:9 box (a vertical one is shown whole, with bars).
+  $('monitor').style.aspectRatio = view ? '16 / 9' : `${s.settings.width} / ${s.settings.height}`;
+  renderAntenna(s);
   const percent = Math.round(Math.min(1, s.audio.level * 1.15) * 100);
   $('meter').firstElementChild.style.height = percent + '%';
   $('meter').setAttribute('aria-valuenow', percent);
+}
+
+// What the monitor shows: 0 = the virtual camera, otherwise the id of a live (its real picture, scenes included).
+let view = 0;
+try { view = Number(localStorage.getItem('view')) || 0; } catch (error) { /* private browsing */ }
+const monitorUrl = () => view ? `/preview?stream=${view}` : '/preview';
+
+function setView(id) {
+  view = id;
+  try { localStorage.setItem('view', id); } catch (error) { /* private browsing */ }
+  $('monitor').src = monitorUrl();
+  $('air-choices').dataset.key = '';
+  render(state);
+}
+
+// The two choices made while live: which template the lives send, and which output the monitor shows.
+function renderAntenna(s) {
+  if (view && !s.streams.some(x => x.id === view)) { setView(0); return; }
+  const key = JSON.stringify([s.templates.map(t => [t.id, t.name]), s.template, s.streams.map(x => [x.id, x.name]), view]);
+  if ($('air-choices').dataset.key === key) return;
+  $('air-choices').dataset.key = key;
+  const choice = (text, pressed, action, extra = '') => {
+    const node = button('choice ' + extra, text, action);
+    node.setAttribute('aria-pressed', String(pressed));
+    return node;
+  };
+  $('air-choices').replaceChildren(
+    choice('Aucun : la source en direct', !s.template, () => call('POST', '/api/templates/0/air')),
+    ...s.templates.map(t => choice(t.name, t.id === s.template, () => call('POST', `/api/templates/${t.id}/air`), 'air')),
+    ...(s.templates.length ? [] : [el('span', 'hint', 'Créez un template dans Scènes, plus bas, pour le choisir ici.')]));
+  $('view-choices').replaceChildren(
+    choice('Caméra virtuelle', !view, () => setView(0)),
+    ...s.streams.map(x => choice(x.name, x.id === view, () => setView(x.id))));
 }
 
 const FACTORS = { eco: 0.1, standard: 0.2, high: 0.3, max: 0.5 };
@@ -660,7 +715,8 @@ setInterval(() => {
   try { glow.drawImage($('monitor'), 0, 0, 32, 18); } catch (error) { /* frame not decodable yet */ }
 }, 200);
 // Encoding the preview costs CPU on the PC: stop it while this tab is hidden.
-document.addEventListener('visibilitychange', () => { $('monitor').src = document.hidden ? '' : '/preview'; });
+document.addEventListener('visibilitychange', () => { $('monitor').src = document.hidden ? '' : monitorUrl(); });
+$('monitor').src = monitorUrl();
 
 let stopped = false;
 $('quit').onclick = async () => {
