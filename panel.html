@@ -139,7 +139,9 @@
   details summary::-webkit-details-marker { display: none; }
   .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 14px; }
   label { display: grid; gap: 5px; font-size: 12px; color: var(--soft); }
-  label.wide { grid-column: 1 / -1; }
+  label.wide, .fields .wide { grid-column: 1 / -1; }
+  .streamlabs { display: grid; gap: 8px; justify-items: start; padding: 12px; border-radius: 12px; border: 1px solid var(--edge); }
+  .streamlabs .hint { margin: 0; }
   input, select { width: 100%; min-width: 0; height: 40px; padding: 0 12px; border-radius: 11px; border: 1px solid var(--edge); background: rgba(7, 6, 13, .55); color: var(--text); font-size: 14px; transition: border-color .15s; }
   input:hover, select:hover { border-color: var(--edge-strong); }
   input:disabled, select:disabled { opacity: .5; }
@@ -593,7 +595,19 @@ function renderCameras(s) {
   }
 }
 
+// A live can go out now: with its server and key, or for TikTok through Streamlabs once signed in.
+const ready = x => x.mode === 'streamlabs' ? state.streamlabs : Boolean(x.url && x.key);
+
+async function signInStreamlabs() {
+  const tab = window.open('', '_blank');  // opened in the click itself, or the browser blocks it
+  const response = await fetch('/api/streamlabs/login', { method: 'POST' });
+  if (response.ok) tab.location = (await response.json()).url;  // once signed in there, this page shows "Connecté"
+  else { tab.close(); notify(await response.text()); }
+}
+
 const FIELDS = [
+  ['mode', 'Comment ouvrir le live TikTok', 'select', 'wide', 'TikTok'],
+  ['title', 'Titre du live', 'text', 'wide', 'TikTok'], ['category', 'Jeu ou catégorie (facultatif)', 'text', 'wide', 'TikTok'],
   ['width', 'Largeur', 'number'], ['height', 'Hauteur', 'number'], ['fps', 'Images par seconde', 'select'],
   ['kbps', 'Débit (kbit/s)', 'number'], ['fit', 'Cadrage', 'select', 'wide'], ['url', 'Serveur (URL RTMP)', 'url', 'wide'],
   ['key', 'Clé de stream', 'password', 'wide'], ['channel', 'Nom de la chaîne (chat et spectateurs)', 'text', 'wide'],
@@ -610,15 +624,19 @@ function buildStrip(x) {
   words.append(el('p', 'dims'), el('p', 'more'));
   format.append(el('span', 'glyph'), words);
   const settings = el('details');
-  settings.open = !x.url || !x.key;
+  settings.open = !ready(x);
   settings.append(el('summary', 'ghost', 'Réglages'));
   const fields = el('div', 'fields');
-  for (const [name, title, type, wide] of FIELDS) {
+  for (const [name, title, type, wide, only] of FIELDS) {
+    if (only && only !== x.name) continue;
     const label = el('label', wide || '', title);
+    label.dataset.field = name;
     let field;
     if (type === 'select') {
       field = el('select');
       const options = name === 'fps' ? [['30', '30'], ['60', '60']]
+        : name === 'mode' ? [['key', 'Avec le serveur et la clé de stream donnés par TikTok'],
+                             ['streamlabs', 'Par Streamlabs : le live et sa clé sont créés à chaque lancement']]
         : [['fill', 'Remplir l\'image (recadre les bords)'], ['fit', 'Tout afficher (bandes noires)'],
            ['faces', 'Suivre les visages (zoom automatique)']];
       for (const [value, text] of options) field.append(new Option(text, value));
@@ -634,6 +652,18 @@ function buildStrip(x) {
       Object.fromEntries([...strip.querySelectorAll('[name]')].map(f => [f.name, f.value])));
     label.append(field);
     fields.append(label);
+  }
+  if (x.name === 'TikTok') {
+    const box = el('div', 'wide streamlabs');
+    box.dataset.field = 'streamlabs';
+    box.append(el('p', 'streamlabs-state'),
+      button('ghost', undefined, () => state.streamlabs ? call('POST', '/api/streamlabs/logout') : signInStreamlabs()),
+      el('p', 'hint', 'Streamlabs est le partenaire de TikTok pour diffuser depuis un ordinateur. Il faut que votre compte ait ' +
+        '« l\'accès TikTok LIVE » de Streamlabs : installez Streamlabs Desktop, connectez-vous avec TikTok et faites la ' +
+        'demande depuis l\'application (quelques jours). Ensuite, connectez-vous ici : à chaque lancement, CameraPro ' +
+        'ouvre le live TikTok et reçoit sa clé, sans TikTok LIVE Studio. Appels non documentés, qui peuvent changer.'));
+    fields.prepend(box);
+    fields.prepend(fields.querySelector('[data-field=mode]'));
   }
   settings.append(fields);
   const actions = el('div', 'actions');
@@ -659,7 +689,21 @@ function renderStreams(s) {
     strip.querySelector('.more').textContent =
       `${x.width > x.height ? 'Horizontal' : x.width < x.height ? 'Vertical' : 'Carré'}, ${x.fps} images/s, ${count(x.kbps)} kbit/s`;
     // A running live keeps its format and server; only its chat channel can still be set.
-    for (const field of strip.querySelectorAll('[name]')) { sync(field, x[field.name] ?? ''); field.disabled = busy(x) && field.name !== 'channel'; }
+    for (const field of strip.querySelectorAll('[name]')) {
+      sync(field, x[field.name] ?? (field.name === 'mode' ? 'key' : ''));
+      field.disabled = busy(x) && field.name !== 'channel';
+    }
+    if (x.name === 'TikTok') {  // show only what the chosen way of opening the live needs
+      const viaStreamlabs = x.mode === 'streamlabs';
+      for (const part of strip.querySelectorAll('[data-field]')) {
+        if (['url', 'key'].includes(part.dataset.field)) part.hidden = viaStreamlabs;
+        if (['title', 'category', 'streamlabs'].includes(part.dataset.field)) part.hidden = !viaStreamlabs;
+      }
+      strip.querySelector('.streamlabs-state').textContent = s.streamlabs
+        ? 'Connecté à Streamlabs.' : 'Pas encore connecté à Streamlabs.';
+      strip.querySelector('.streamlabs button').textContent = s.streamlabs
+        ? 'Se déconnecter de Streamlabs' : 'Se connecter à Streamlabs avec TikTok';
+    }
     const stats = strip.querySelector('.strip-stats');
     if (x.state === 'live') {
       stats.replaceChildren(lamp(x.health), el('strong', '', HEALTH[x.health]),
@@ -670,7 +714,8 @@ function renderStreams(s) {
     } else if (x.state === 'starting') {
       stats.replaceChildren(lamp('medium'), el('span', '', 'Connexion au serveur…'));
     } else {
-      stats.replaceChildren(el('span', '', x.url && x.key ? 'Prêt à diffuser.' : 'Ajoutez le serveur et la clé de stream dans Réglages.'));
+      stats.replaceChildren(el('span', '', ready(x) ? 'Prêt à diffuser.'
+        : x.mode === 'streamlabs' ? 'Connectez-vous à Streamlabs dans Réglages.' : 'Ajoutez le serveur et la clé de stream dans Réglages.'));
     }
     const go = strip.querySelector('.go');
     go.classList.toggle('stop', busy(x));
@@ -751,9 +796,9 @@ $('source-fields').onchange = () => {
 
 $('master').onclick = async () => {
   const running = state.streams.filter(busy);
-  const ready = state.streams.filter(x => x.url && x.key);
-  if (!running.length && !ready.length) { notify('Aucun live configuré : ajoutez le serveur et la clé de stream d\'au moins une plateforme.'); return; }
-  for (const x of running.length ? running : ready) await call('POST', `/api/streams/${x.id}/${running.length ? 'stop' : 'start'}`);
+  const waiting = state.streams.filter(ready);
+  if (!running.length && !waiting.length) { notify('Aucun live configuré : ajoutez le serveur et la clé de stream d\'au moins une plateforme.'); return; }
+  for (const x of running.length ? running : waiting) await call('POST', `/api/streams/${x.id}/${running.length ? 'stop' : 'start'}`);
 };
 $('link-close').onclick = () => $('link').close();
 $('size').onchange = $('fps').onchange = () => {
@@ -785,6 +830,14 @@ $('quit').onclick = async () => {
   $('notice').textContent = 'CameraPro est arrêté : lives, caméra virtuelle et sources sont coupés. Relancez-le pour continuer.';
   $('notice').hidden = false;
 };
+
+// Back from Streamlabs' sign-in page: say how it went, then clean the address.
+const signedIn = new URLSearchParams(location.search).get('streamlabs');
+if (signedIn) {
+  notify(signedIn === 'ok' ? 'Connecté à Streamlabs : le live TikTok peut être lancé d\'ici.'
+    : 'Streamlabs a refusé la connexion. Réessayez, ou vérifiez que votre compte a l\'accès TikTok LIVE de Streamlabs.');
+  history.replaceState(null, '', '/');
+}
 
 const poll = () => { if (!document.hidden && !stopped) call('GET', `/api/state?after=${lastMessage}`); };
 poll();

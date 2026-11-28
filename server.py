@@ -40,11 +40,12 @@ from aiohttp import WSMsgType, web
 from av.video.reformatter import VideoReformatter
 
 from chat import Chat
+import streamlabs
 from alerts import KINDS, Alerts
 from faces import Faces
 from scenes import FITS, TRANSITIONS, Compositor, clean_layers, even, planes
 
-VERSION = "1.0.5"  # also read by build.py; a release is tagged "v" + this
+VERSION = "1.0.6"  # also read by build.py; a release is tagged "v" + this
 RELEASES = "https://api.github.com/repos/tomDeprez/CameraPro/releases/latest"
 FROZEN = getattr(sys, "frozen", False)  # True in the installed program (PyInstaller), False when run from source
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))  # the pages and scripts served to browsers
@@ -78,7 +79,9 @@ DEFAULTS = {
         {"id": 2, "name": "Kick", "url": "", "key": "", "channel": "",
          "width": 1920, "height": 1080, "fps": 30, "kbps": 6000, "fit": "fill"},
         {"id": 3, "name": "TikTok", "url": "", "key": "", "channel": "",
-         "width": 1080, "height": 1920, "fps": 30, "kbps": 4500, "fit": "fill"},
+         "width": 1080, "height": 1920, "fps": 30, "kbps": 4500, "fit": "fill",
+         # "key": server and key typed in. "streamlabs": a live opened through Streamlabs at each start.
+         "mode": "key", "title": "", "category": ""},
     ],
 }
 
@@ -553,6 +556,8 @@ class Studio:
         DATA.mkdir(parents=True, exist_ok=True)
         self.path = DATA / "settings.json"
         self.update = None  # {"version", "url"} once a newer release is known
+        self.signing_in = None  # the verifier of a Streamlabs sign-in in progress
+        self.opened = {}  # live id -> id of the TikTok live Streamlabs opened for it, to end it with
         self.quit = asyncio.Event()
         saved = json.loads(self.path.read_text("utf-8")) if self.path.exists() else {}
         self.settings = {**json.loads(json.dumps(DEFAULTS)), **saved}
@@ -649,6 +654,7 @@ class Studio:
             "source": out.source, "camera_device": out.cam.device, "cameras": cameras, "streams": streams,
             "templates": s["templates"], "template": s["template"],
             "version": VERSION, "update": self.update,
+            "streamlabs": bool(s.get("streamlabs_token")),  # signed in; the token itself never leaves the server
             "audio": {"devices": [d["name"] for d in self.audio.outputs()], "level": self.audio.level(),
                       "error": self.audio.error},
             "chat": {"messages": [] if after is None else self.chat.since(after), "sources": self.chat.summary()},
@@ -763,7 +769,10 @@ async def local_only(request, handler):
     # this blocks other websites open in the browser (CSRF, DNS rebinding).
     allowed = {f"localhost:{PANEL_PORT}", f"127.0.0.1:{PANEL_PORT}"}
     origin = request.headers.get("Origin")
-    if request.host not in allowed or (origin and origin.split("//")[-1] not in allowed):
+    # One exception: Streamlabs' sign-in page handing its code back, while a sign-in is in progress.
+    # The code is useless without the verifier kept here, so another site gains nothing by sending one.
+    handing_back = request.path == "/" and "code" in request.query and request.app[STUDIO].signing_in
+    if request.host not in allowed or (origin and origin.split("//")[-1] not in allowed and not handing_back):
         raise web.HTTPForbidden()
     return await handler(request)
 
@@ -773,7 +782,31 @@ def reply(studio):
 
 
 async def panel_page(request):
+    studio = request.app[STUDIO]
+    if "code" in request.query and studio.signing_in:  # the browser is back from Streamlabs' sign-in page
+        verifier, studio.signing_in = studio.signing_in, None
+        try:
+            studio.settings["streamlabs_token"] = await streamlabs.token(studio.chat.session, verifier, request.query["code"])
+            studio.save()
+            outcome = "ok"
+        except (ValueError, aiohttp.ClientError, asyncio.TimeoutError):
+            outcome = "refused"
+        raise web.HTTPFound(f"/?streamlabs={outcome}")  # drops the code from the address bar
     return web.FileResponse(HERE / "panel.html", headers={"Cache-Control": "no-store"})
+
+
+async def streamlabs_login(request):
+    """Starts a sign-in: the panel opens the address returned, and Streamlabs sends the browser back to `/`."""
+    studio = request.app[STUDIO]
+    studio.signing_in, code_challenge = streamlabs.challenge()
+    return web.json_response({"url": streamlabs.login_url(code_challenge, PANEL_PORT)})
+
+
+async def streamlabs_logout(request):
+    studio = request.app[STUDIO]
+    studio.settings.pop("streamlabs_token", None)
+    studio.save()
+    return reply(studio)
 
 
 async def get_state(request):
@@ -1054,6 +1087,11 @@ async def set_stream(request):
     if fps not in (30, 60) or not 300 <= kbps <= 40000:
         raise web.HTTPBadRequest(text="Débit entre 300 et 40000 kbit/s, 30 ou 60 images par seconde.")
     channel = str(body.get("channel", conf["channel"])).strip().lstrip("@").lower()
+    if body.get("mode") in ("key", "streamlabs"):
+        conf["mode"] = body["mode"]
+    for field, longest in (("title", 100), ("category", 50)):
+        if field in body:
+            conf[field] = str(body[field]).strip()[:longest]
     conf |= {"url": url, "key": str(body.get("key", conf["key"])).strip(), "channel": channel,
              "width": width, "height": height,
              "fps": fps, "kbps": kbps, "fit": body["fit"] if body.get("fit") in FITS else conf["fit"]}
@@ -1065,13 +1103,25 @@ async def set_stream(request):
 async def start_stream(request):
     studio = request.app[STUDIO]
     conf = studio.stream_conf(request)
-    if not conf["url"] or not conf["key"]:
+    through_streamlabs = conf.get("mode") == "streamlabs"
+    access = studio.settings.get("streamlabs_token")
+    if through_streamlabs and not access:
+        raise web.HTTPBadRequest(text="Connectez-vous d'abord à Streamlabs avec votre compte TikTok (Réglages du live).")
+    if not through_streamlabs and (not conf["url"] or not conf["key"]):
         raise web.HTTPBadRequest(text="Renseignez l'URL du serveur et la clé de diffusion.")
     if not shutil.which("ffmpeg"):
         raise web.HTTPBadRequest(text="ffmpeg est introuvable : installez-le (winget install Gyan.FFmpeg).")
     previous = studio.streams.pop(conf["id"], None)
     if previous:
         previous.stop()
+    await close_opened(studio, conf["id"])
+    if through_streamlabs:  # Streamlabs opens the TikTok live and says where to send it; nothing of it is saved
+        try:
+            url, key, studio.opened[conf["id"]] = await streamlabs.start(
+                studio.chat.session, access, conf.get("title") or "Live", conf.get("category", ""))
+        except (ValueError, aiohttp.ClientError, asyncio.TimeoutError) as error:
+            raise web.HTTPBadRequest(text=f"Streamlabs n'a pas ouvert le live TikTok. Sa réponse : {error}")
+        conf = {**conf, "url": url, "key": key}
     encoder = await asyncio.get_running_loop().run_in_executor(None, pick_encoder)
     out = studio.output
     # A live with a scene in any template is drawn here at its own format, so templates can be
@@ -1084,11 +1134,21 @@ async def start_stream(request):
     return reply(studio)
 
 
+async def close_opened(studio, stream_id):
+    """Ends the TikTok live Streamlabs opened for a live, if there is one: else TikTok keeps it open, without picture."""
+    opened, access = studio.opened.pop(stream_id, None), studio.settings.get("streamlabs_token")
+    if opened and access:
+        with contextlib.suppress(aiohttp.ClientError, asyncio.TimeoutError):
+            await streamlabs.end(studio.chat.session, access, opened)
+
+
 async def stop_stream(request):
     studio = request.app[STUDIO]
-    run = studio.streams.pop(studio.stream_conf(request)["id"], None)
+    stream_id = studio.stream_conf(request)["id"]
+    run = studio.streams.pop(stream_id, None)
     if run:
         run.stop()
+    await close_opened(studio, stream_id)
     return reply(studio)
 
 
@@ -1177,6 +1237,7 @@ async def serve():
         web.post(r"/api/templates/{id:\d+}", save_template), web.delete(r"/api/templates/{id:\d+}", remove_template),
         web.post(r"/api/templates/{id:\d+}/air", air_template), web.post("/api/quit", quit_app),
         web.post("/api/alerts/test", test_alert),
+        web.post("/api/streamlabs/login", streamlabs_login), web.post("/api/streamlabs/logout", streamlabs_logout),
     ])
     for app, host, port, tls in ((phones, "0.0.0.0", PHONE_PORT, tls_context(studio.ip)),
                                  (panel, "127.0.0.1", PANEL_PORT, None)):
@@ -1201,6 +1262,8 @@ async def serve():
             checking.cancel()
         for stream in studio.streams.values():
             stream.stop()
+        for stream_id in list(studio.opened):
+            await close_opened(studio, stream_id)
         studio.output.cam.close()
 
 

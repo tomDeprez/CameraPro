@@ -36,7 +36,7 @@
 | **Suivi des visages** | Par live ou par calque : le cadre zoome sur votre visage, et recule pour montrer tout le monde quand quelqu'un vous rejoint. Détection légère, cinq fois par seconde. |
 | **Image améliorée** | Par source : plus nette, un peu plus de contraste et de couleur. Appliqué une fois à la réception, donc visible sur toutes les sorties ; environ 0,15 cœur par source en 1080p. |
 | **Alertes** | Abonnement, cadeau, raid, bits, follow : le pseudo s'affiche sur le live avec un jingle. Jingles originaux fournis, ou vos propres sons. |
-| **TikTok sans clé de stream** | La caméra virtuelle peut montrer le rendu d'un live, scènes comprises : TikTok LIVE Studio la prend comme caméra. |
+| **TikTok sans clé de stream** | Deux voies. Par Streamlabs, partenaire de TikTok : connectez-vous une fois, CameraPro ouvre le live et reçoit sa clé à chaque lancement (il faut l'accès TikTok LIVE de Streamlabs). Ou par TikTok LIVE Studio : la caméra virtuelle peut montrer le rendu d'un live, scènes comprises. |
 | **Chat unifié** | Les messages Twitch, Kick et TikTok au même endroit, avec le nombre de spectateurs par plateforme et le total. |
 | **Contrôle du flux** | Indicateur Bon / Moyen / Mauvais sur chaque source et chaque live, images perdues, débit réel. |
 
@@ -120,7 +120,8 @@ image perdue, environ un cœur de processeur pour les trois encodeurs.
 | `scenes.py` | Scènes : plusieurs sources dessinées sur le canevas d'un live, formes et contours |
 | `faces.py` | Suivi des visages (YuNet, via OpenCV) |
 | `alerts.py` | Alertes : bannière au pseudo et jingles |
-| `chat.py` | Chat, spectateurs et événements Twitch et Kick |
+| `chat.py` | Chat, spectateurs et événements Twitch, Kick et TikTok |
+| `streamlabs.py` | Ouverture d'un live TikTok par Streamlabs |
 | `panel.html` | La régie (sur le PC, `localhost` uniquement) |
 | `editor.js`, `editor.css` | L'éditeur de scènes de la régie |
 | `index.html` | La page ouverte sur le téléphone ou sur l'autre PC |
@@ -141,7 +142,10 @@ image perdue, environ un cœur de processeur pour les trois encodeurs.
   animées. Sans scène, un live coûte beaucoup moins (le recadrage est fait par `ffmpeg`).
 - Les follows Twitch ne déclenchent pas d'alerte : Twitch ne les annonce qu'à une application connectée au compte.
 - Les alertes Kick reposent sur des noms d'événements non documentés, jamais observés en direct ici.
-- CameraPro ne récupère pas de clé TikTok avec vos cookies : cela passe par l'interface privée de TikTok, casse à
-  chaque changement et expose le compte à une suspension. Deux voies sûres : la clé officielle de TikTok LIVE Producer
-  si votre compte y a droit, ou TikTok LIVE Studio avec la caméra virtuelle de CameraPro.
+- Le live TikTok par Streamlabs utilise les appels de Streamlabs Desktop, non documentés (repris du projet libre
+  [StreamLabsTikTokStreamKeyGenerator](https://github.com/Loukious/StreamLabsTikTokStreamKeyGenerator)) : ils peuvent
+  changer, et Streamlabs peut ne pas apprécier. Le jeton de connexion est gardé dans `settings.json`.
+- CameraPro ne se fait pas passer pour TikTok LIVE Studio avec vos cookies TikTok : cette méthode demande de signer
+  les requêtes par un service tiers payant et d'imiter les métadonnées de LIVE Studio, faute de quoi TikTok restreint
+  la visibilité du live.
 - Pas d'images, de textes ni de volume par source dans les scènes pour l'instant.
