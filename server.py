@@ -561,7 +561,6 @@ class Studio:
         self.quit = asyncio.Event()
         saved = json.loads(self.path.read_text("utf-8")) if self.path.exists() else {}
         self.settings = {**json.loads(json.dumps(DEFAULTS)), **saved}
-        self.ip = lan_ip()
         self.pool = ThreadPoolExecutor(max_workers=1)  # everything touching the decoder and the camera
         self.phones, self.streams = {}, {}
         self.output, self.audio, self.chat = Output(), Audio(), Chat()
@@ -576,6 +575,12 @@ class Studio:
         """A follow, subscription, gift, raid or cheer: listed in the chat and, when alerts are on, shown on the lives."""
         self.chat.add(platform, name, KINDS[kind] + (f" : {detail}" if detail else ""))
         self.alerts.add(kind, name, detail)
+
+    @property
+    def ip(self):
+        # Asked each time, not once at start: plug the cable in later and the links and QR codes
+        # move to the cable's address, instead of keeping the sources on Wi-Fi.
+        return lan_ip()
 
     def save(self):
         self.path.write_text(json.dumps(self.settings, indent=2), "utf-8")
