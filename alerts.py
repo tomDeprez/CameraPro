@@ -20,7 +20,7 @@ RATE = 48000
 SHOWN = 5.5  # seconds a banner stays
 KINDS = {  # kind -> the line above the name
     "follow": "Nouveau follow", "sub": "Nouvel abonnement", "gift": "Abonnements offerts",
-    "raid": "Raid", "bits": "Bits",
+    "raid": "Raid", "bits": "Bits", "present": "Cadeau",  # present: a TikTok gift (a rose, a lion...)
 }
 FONTS = ("C:/Windows/Fonts/seguibl.ttf", "C:/Windows/Fonts/segoeuib.ttf", "C:/Windows/Fonts/arialbd.ttf")
 
@@ -94,6 +94,7 @@ def jingle(kind):
         "gift": [xylophone([do, mi, sol, do2], 0.09), xylophone([mi, sol, do2, do2 * 1.25], 0.09), boing(0.5)],
         "raid": [whistle(1600, 400, 0.5), boing(0.45), boing(0.45), xylophone([sol, do2])],
         "bits": [xylophone([do2, do2 * 1.25, do2 * 1.5], 0.07)],
+        "present": [xylophone([sol, do2, do2 * 1.5], 0.07)],
     }[kind]
     sound = np.concatenate(parts)
     return (sound / np.abs(sound).max() * 0.3 * 32767).astype(np.int16).tobytes()

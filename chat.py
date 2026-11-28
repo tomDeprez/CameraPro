@@ -5,9 +5,11 @@ so this uses the public endpoints their own web pages use. They are undocumented
 when one changes, that platform's two functions here are what needs updating.
 """
 import asyncio
+import contextlib
 import json
 import random
 import re
+import ssl
 from collections import deque
 from urllib.parse import quote
 
@@ -151,10 +153,71 @@ async def kick_viewers(session, channel):
     return live["viewer_count"] if live else None
 
 
+_tiktok_viewers = {}  # channel -> viewers of its live, told by TikTok on the same connection as the chat
+
+
+async def tiktok_listen(chat, session, channel):
+    """Chat, follows, gifts and subscriptions of a TikTok live, read with the TikTokLive library.
+
+    Unofficial: the library reads a live's public chat from the user name alone, without
+    signing in. Its connection is signed by a third-party service (Euler Stream), which
+    receives that name and limits how often a free user may connect.
+    """
+    client = None
+    try:
+        from TikTokLive import TikTokLiveClient
+        from TikTokLive.events import CommentEvent, FollowEvent, GiftEvent, RoomUserSeqEvent, SubNotifyEvent
+
+        # Windows' own certificates, like the rest of the program: the library's bundled list
+        # does not know the certificate of a company or antivirus proxy.
+        client = TikTokLiveClient(unique_id=channel, web_kwargs={"httpx_kwargs": {"verify": ssl.create_default_context()}})
+
+        def name(event):
+            return getattr(event.user, "nickname", "") or getattr(event.user, "unique_id", "") or "?"
+
+        @client.on(CommentEvent)
+        async def comment(event):
+            chat.add("TikTok", name(event), event.comment)
+
+        @client.on(FollowEvent)
+        async def follow(event):
+            chat.event("TikTok", "follow", name(event))
+
+        @client.on(SubNotifyEvent)
+        async def subscription(event):
+            chat.event("TikTok", "sub", name(event), f"{event.sub_month} mois" if (event.sub_month or 0) > 1 else "")
+
+        @client.on(GiftEvent)
+        async def gift(event):
+            if not event.streaking:  # a combo is announced once, when it ends, with its count
+                chat.event("TikTok", "present", name(event),
+                           f"{event.repeat_count or 1} × {getattr(event.gift, 'name', '') or 'cadeau'}")
+
+        @client.on(RoomUserSeqEvent)
+        async def audience(event):
+            _tiktok_viewers[channel] = event.total
+
+        await (await client.start())  # start() gives the task that ends with the live or the connection
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # the library's errors are not all documented: offline, unknown name, quota, network
+        await asyncio.sleep(55)  # with the caller's own pause: one try a minute, to spare the signing service's quota
+    finally:
+        _tiktok_viewers.pop(channel, None)
+        if client:
+            with contextlib.suppress(Exception):
+                await client.disconnect()
+
+
+async def tiktok_viewers(session, channel):
+    return _tiktok_viewers.get(channel)
+
+
 # name -> (chat listener, viewer counter, allowed channel names)
 PLATFORMS = {
     "Twitch": (twitch_listen, twitch_viewers, r"[a-z0-9_]{1,25}"),
     "Kick": (kick_listen, kick_viewers, r"[a-z0-9_-]{1,40}"),
+    "TikTok": (tiktok_listen, tiktok_viewers, r"[a-z0-9_.]{2,24}"),
 }
 
 

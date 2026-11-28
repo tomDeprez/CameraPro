@@ -37,7 +37,7 @@
 | **Image améliorée** | Par source : plus nette, un peu plus de contraste et de couleur. Appliqué une fois à la réception, donc visible sur toutes les sorties ; environ 0,15 cœur par source en 1080p. |
 | **Alertes** | Abonnement, cadeau, raid, bits, follow : le pseudo s'affiche sur le live avec un jingle. Jingles originaux fournis, ou vos propres sons. |
 | **TikTok sans clé de stream** | La caméra virtuelle peut montrer le rendu d'un live, scènes comprises : TikTok LIVE Studio la prend comme caméra. |
-| **Chat unifié** | Les messages Twitch et Kick au même endroit, avec le nombre de spectateurs par plateforme et le total. |
+| **Chat unifié** | Les messages Twitch, Kick et TikTok au même endroit, avec le nombre de spectateurs par plateforme et le total. |
 | **Contrôle du flux** | Indicateur Bon / Moyen / Mauvais sur chaque source et chaque live, images perdues, débit réel. |
 
 ## Installer
@@ -130,7 +130,9 @@ image perdue, environ un cœur de processeur pour les trois encodeurs.
 
 ## Limites connues
 
-- Le chat TikTok n'est pas branché : TikTok n'offre pas d'accès public à ses messages.
+- Le chat, les spectateurs et les alertes TikTok passent par la bibliothèque non officielle
+  [TikTokLive](https://github.com/isaackogan/TikTokLive), sans connexion à votre compte. Elle fait signer sa connexion
+  par un service tiers (Euler Stream), qui reçoit votre pseudo TikTok et limite le nombre de connexions gratuites.
 - Le chat et les compteurs Twitch et Kick passent par les points d'accès publics de leurs sites, non documentés : ils
   peuvent casser si une plateforme les modifie.
 - Pour utiliser le son du téléphone comme micro dans un autre logiciel, il faut un câble audio virtuel comme
