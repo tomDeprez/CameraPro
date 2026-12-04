@@ -48,23 +48,22 @@ Ouvrez **PowerShell** (menu Démarrer, tapez « PowerShell ») et collez cette l
 irm https://raw.githubusercontent.com/tomDeprez/CameraPro/main/install.ps1 | iex
 ```
 
-Elle télécharge CameraPro, l'installe pour votre compte et le démarre. Pas besoin d'être administrateur, et pas
-d'alerte « Windows a protégé votre ordinateur » : rien ne passe par le navigateur. La même ligne met à jour.
+Elle télécharge CameraPro, l'installe pour votre compte et le démarre, sans alerte « Windows a protégé votre
+ordinateur » : rien ne passe par le navigateur. La même ligne met à jour.
 
-Ensuite :
+Windows demande une fois une autorisation d'administrateur, pour deux choses : installer la **caméra virtuelle**
+(celle que voient Teams, Zoom, Discord) et ouvrir le port 8443 du pare-feu aux téléphones. Vous pouvez refuser :
+CameraPro s'installe et diffuse quand même, sans ces deux choses. Pas besoin d'installer OBS Studio : son pilote de
+caméra virtuelle est livré avec CameraPro (s'il est déjà installé, c'est le sien qui sert).
 
-1. Installez [OBS Studio](https://obsproject.com/fr) si ce n'est pas fait : CameraPro utilise son pilote de caméra
-   virtuelle (OBS n'a pas besoin de tourner).
-2. Pour les lives, installez [FFmpeg](https://ffmpeg.org/) : `winget install Gyan.FFmpeg`.
-3. Pour connecter un téléphone, ouvrez le port 8443 du pare-feu, dans un PowerShell administrateur :
-   `New-NetFirewallRule -DisplayName "CameraPro" -Direction Inbound -Protocol TCP -LocalPort 8443 -Action Allow`
+Pour les lives, installez aussi [FFmpeg](https://ffmpeg.org/) : `winget install Gyan.FFmpeg`.
 
 Pour désinstaller :
 `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/tomDeprez/CameraPro/main/install.ps1))) -Uninstall`
 
 **Autre voie : l'installeur classique.**
 [CameraPro-Setup.exe](https://github.com/tomDeprez/CameraPro/releases/latest/download/CameraPro-Setup.exe) demande
-les droits d'administrateur et ouvre lui-même le pare-feu. Il n'est pas signé : SmartScreen affiche « Windows a
+les droits d'administrateur, installe la caméra virtuelle et ouvre le pare-feu. Il n'est pas signé : SmartScreen affiche « Windows a
 protégé votre ordinateur », cliquez sur **Informations complémentaires** puis **Exécuter quand même**.
 
 Si Windows refuse quand même de lancer CameraPro avec un message sur le **contrôle intelligent des applications**
@@ -81,12 +80,18 @@ CameraPro tourne sans fenêtre : la régie s'ouvre dans le navigateur, et le bou
 
 1. Dans la régie, cliquez sur **Réglages et lien** d'une source et scannez le QR code avec le téléphone (même Wi-Fi).
 2. Acceptez l'avertissement de certificat (il est auto-signé : les navigateurs exigent HTTPS pour ouvrir la caméra).
-3. Dans votre logiciel de visio, choisissez la caméra **OBS Virtual Camera**.
+3. Dans votre logiciel de visio, choisissez la caméra **OBS Virtual Camera** (c'est le nom que porte le pilote,
+   même sans OBS Studio).
 4. Pour un live : collez le serveur RTMP et la clé de stream de la plateforme dans **Réglages**, puis **Lancer**.
 
 ## Depuis les sources
 
-Prérequis : Windows 10 ou 11, [Python 3.12](https://www.python.org/downloads/), OBS Studio et FFmpeg comme ci-dessus.
+Prérequis : Windows 10 ou 11, [Python 3.12](https://www.python.org/downloads/), FFmpeg comme ci-dessus, et
+[OBS Studio](https://obsproject.com/fr) pour sa caméra virtuelle (`build.py` prend son pilote pour le livrer avec
+l'installeur ; OBS n'a pas besoin de tourner).
+
+La caméra virtuelle livrée est le pilote d'OBS Studio, non modifié, sous licence GNU GPL version 2 : sa licence et
+l'adresse de son code source sont dans le dossier `virtualcam` de l'installation.
 
 ```bat
 git clone https://github.com/tomDeprez/CameraPro.git

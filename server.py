@@ -44,7 +44,7 @@ from alerts import KINDS, Alerts
 from faces import Faces
 from scenes import FITS, TRANSITIONS, Compositor, clean_layers, even, planes
 
-VERSION = "1.0.8"  # also read by build.py; a release is tagged "v" + this
+VERSION = "1.0.9"  # also read by build.py; a release is tagged "v" + this
 RELEASES = "https://api.github.com/repos/tomDeprez/CameraPro/releases/latest"
 FROZEN = getattr(sys, "frozen", False)  # True in the installed program (PyInstaller), False when run from source
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))  # the pages and scripts served to browsers
@@ -230,7 +230,7 @@ def new_decoder():
 class Output:
     """The live source: its decoded picture, and that picture fitted onto the virtual camera."""
 
-    cam = None
+    cam, error = None, ""  # no camera: error says why, in the panel's words
 
     def __init__(self):
         self.scaler = VideoReformatter()  # one per thread that scales: they are not thread-safe
@@ -243,7 +243,13 @@ class Output:
         with self.lock:
             if self.cam:
                 self.cam.close()
-            self.cam = pyvirtualcam.Camera(w, h, fps, fmt=pyvirtualcam.PixelFormat.I420, backend="obs")
+            # Without the camera (its driver is not installed, or OBS itself is sending to it) the rest
+            # still works: sources, scenes and lives never go through it.
+            try:
+                self.cam, self.error = pyvirtualcam.Camera(w, h, fps, fmt=pyvirtualcam.PixelFormat.I420, backend="obs"), ""
+            except RuntimeError as error:
+                self.cam = None
+                self.error = "non installée" if "not found" in str(error) else "occupée par un autre logiciel (OBS ?)"
             self.w, self.h, self.fps = w, h, fps
             self.black = np.zeros(w * h * 3 // 2, np.uint8)
             self.black[w * h :] = 128
@@ -253,7 +259,8 @@ class Output:
         with self.lock:
             if len(image) == len(self.black):  # a picture drawn for the size the camera had a moment ago is dropped
                 self.frame = image, self.w, self.h  # one tuple, so readers never see a size mismatch
-                self.cam.send(image)
+                if self.cam:
+                    self.cam.send(image)
 
     def blank(self):
         self.source = None
@@ -666,7 +673,7 @@ class Studio:
         return {
             "settings": {k: s[k] for k in ("width", "height", "fps", "audio_device", "transition", "transition_ms",
                                            "camera_shows", "alerts")},
-            "source": out.source, "camera_device": out.cam.device, "cameras": cameras, "streams": streams,
+            "source": out.source, "camera_error": out.error, "cameras": cameras, "streams": streams,
             "templates": s["templates"], "template": s["template"],
             "version": VERSION, "update": self.update,
             "streamlabs": bool(s.get("streamlabs_token")),  # signed in; the token itself never leaves the server
@@ -1313,7 +1320,7 @@ async def serve():
         await runner.setup()
         await web.TCPSite(runner, host, port, ssl_context=tls).start()
 
-    print(f"Camera virtuelle : {studio.output.cam.device}")
+    print(f"Camera virtuelle : {studio.output.cam.device if studio.output.cam else studio.output.error}")
     print(f"Regie            : http://localhost:{PANEL_PORT}")
     for c in studio.settings["cameras"]:
         print(f"Source {c['id']}         : https://{studio.ip}:{PHONE_PORT}/cam/{c['id']}")
@@ -1331,7 +1338,8 @@ async def serve():
             stream.stop()
         for stream_id in list(studio.opened):
             await close_opened(studio, stream_id)
-        studio.output.cam.close()
+        if studio.output.cam:
+            studio.output.cam.close()
 
 
 def main():
@@ -1350,9 +1358,7 @@ def main():
         if not FROZEN:
             raise
         # No console in the installed program: say why it cannot start.
-        hint = ("OBS Studio doit être installé : CameraPro utilise sa caméra virtuelle. "
-                "Fermez aussi OBS s'il utilise déjà cette caméra.\n\n") if "obs" in str(error).lower() else ""
-        ctypes.windll.user32.MessageBoxW(None, f"{hint}{type(error).__name__} : {error}", "CameraPro", 0x10)
+        ctypes.windll.user32.MessageBoxW(None, f"{type(error).__name__} : {error}", "CameraPro", 0x10)
 
 
 if __name__ == "__main__":

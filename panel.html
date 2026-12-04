@@ -447,7 +447,7 @@ function renderChecks(s) {
   const failed = s.streams.filter(x => x.state === 'error');
   const worst = ['bad', 'medium', 'good'].find(level => running.some(x => (x.state === 'live' ? x.health : 'medium') === level));
   const rows = [
-    ['Caméra virtuelle', 'good', 'prête'],
+    ['Caméra virtuelle', s.camera_error ? '' : 'good', s.camera_error || 'prête'],  // optional: lives do without it
     ['Source', on ? 'good' : 'bad', on ? sourceName(live).toLowerCase() : 'aucune en direct'],
     ['Flux', on ? live.health : '', on ? HEALTH[live.health].toLowerCase() : 'en attente'],
     ['Son', on && live.mic ? 'good' : '', on && live.mic ? 'reçu' : 'coupé'],

@@ -73,7 +73,15 @@ def bitmap(name, width, height, radius, centre_y):
     (HERE / name).write_bytes(encode("bmp", canvas.round().astype(np.uint8), "rgb24", "bgr24"))
 
 
+def placeholder():
+    """What the virtual camera shows in other programs while CameraPro is not running (the driver reads it)."""
+    canvas = backdrop(1280, 720)
+    logo(canvas, 640, 360, 150)
+    (HERE / "placeholder.png").write_bytes(encode("png", canvas.round().astype(np.uint8), "rgb24", "rgb24"))
+
+
 if __name__ == "__main__":
+    placeholder()
     icon()
     bitmap("installer-side.bmp", 328, 628, 86, 0.36)   # twice the wizard's 164 x 314, for sharp high-DPI screens
     bitmap("installer-small.bmp", 110, 110, 40, 0.5)   # twice 55 x 55
