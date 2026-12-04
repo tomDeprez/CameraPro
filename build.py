@@ -45,7 +45,8 @@ cam = ROOT / "dist" / "CameraPro" / "virtualcam"
 cam.mkdir()
 for path in DRIVER:
     shutil.copy2(path, cam)
-shutil.copy2(ROOT / "assets" / "placeholder.png", cam)
+for name in ("placeholder.png", "camera.cmd"):  # camera.cmd registers the driver where install.ps1 installed
+    shutil.copy2(ROOT / "assets" / name, cam)
 shutil.copy2(OBS / "data/obs-studio/license/gplv2.txt", cam / "LICENSE.txt")
 info = pefile.PE(str(DRIVER[0])).VS_FIXEDFILEINFO[0]
 obs = f"{info.FileVersionMS >> 16}.{info.FileVersionMS & 0xFFFF}.{info.FileVersionLS >> 16}"

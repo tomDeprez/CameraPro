@@ -46,6 +46,8 @@ Source: "dist\CameraPro\virtualcam\*"; DestDir: "{app}\virtualcam"; Flags: ignor
 [Icons]
 Name: "{autoprograms}\CameraPro"; Filename: "{app}\CameraPro.exe"
 Name: "{autodesktop}\CameraPro"; Filename: "{app}\CameraPro.exe"; Tasks: desktopicon
+; Installed for one user, without admin rights, the virtual camera is not registered: this does it, asking for them.
+Name: "{autoprograms}\CameraPro, caméra virtuelle"; Filename: "{app}\virtualcam\camera.cmd"; Check: not IsAdminInstallMode
 
 [Run]
 ; Phones and other computers reach CameraPro on port 8443.

@@ -48,15 +48,16 @@ Ouvrez **PowerShell** (menu Démarrer, tapez « PowerShell ») et collez cette l
 irm https://raw.githubusercontent.com/tomDeprez/CameraPro/main/install.ps1 | iex
 ```
 
-Elle télécharge CameraPro, l'installe pour votre compte et le démarre, sans alerte « Windows a protégé votre
-ordinateur » : rien ne passe par le navigateur. La même ligne met à jour.
+Elle télécharge CameraPro, l'installe pour votre compte et le démarre. Pas besoin d'être administrateur, et pas
+d'alerte « Windows a protégé votre ordinateur » : rien ne passe par le navigateur. La même ligne met à jour.
 
-Windows demande une fois une autorisation d'administrateur, pour deux choses : installer la **caméra virtuelle**
-(celle que voient Teams, Zoom, Discord) et ouvrir le port 8443 du pare-feu aux téléphones. Vous pouvez refuser :
-CameraPro s'installe et diffuse quand même, sans ces deux choses. Pas besoin d'installer OBS Studio : son pilote de
-caméra virtuelle est livré avec CameraPro (s'il est déjà installé, c'est le sien qui sert).
+Ensuite :
 
-Pour les lives, installez aussi [FFmpeg](https://ffmpeg.org/) : `winget install Gyan.FFmpeg`.
+1. Dans le menu Démarrer, lancez **CameraPro, caméra virtuelle** et acceptez la demande de Windows. Ce raccourci
+   installe la caméra que voient Teams, Zoom et Discord, et ouvre le port 8443 du pare-feu aux téléphones. Pas besoin
+   d'installer OBS Studio : son pilote de caméra virtuelle est livré avec CameraPro (s'il est déjà installé, c'est le
+   sien qui sert). Sans cette étape, CameraPro marche quand même : sources, scènes et lives.
+2. Pour les lives, installez [FFmpeg](https://ffmpeg.org/) : `winget install Gyan.FFmpeg`.
 
 Pour désinstaller :
 `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/tomDeprez/CameraPro/main/install.ps1))) -Uninstall`

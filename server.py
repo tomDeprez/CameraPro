@@ -44,7 +44,7 @@ from alerts import KINDS, Alerts
 from faces import Faces
 from scenes import FITS, TRANSITIONS, Compositor, clean_layers, even, planes
 
-VERSION = "1.0.9"  # also read by build.py; a release is tagged "v" + this
+VERSION = "1.0.10"  # also read by build.py; a release is tagged "v" + this
 RELEASES = "https://api.github.com/repos/tomDeprez/CameraPro/releases/latest"
 FROZEN = getattr(sys, "frozen", False)  # True in the installed program (PyInstaller), False when run from source
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))  # the pages and scripts served to browsers
@@ -249,7 +249,9 @@ class Output:
                 self.cam, self.error = pyvirtualcam.Camera(w, h, fps, fmt=pyvirtualcam.PixelFormat.I420, backend="obs"), ""
             except RuntimeError as error:
                 self.cam = None
-                self.error = "non installée" if "not found" in str(error) else "occupée par un autre logiciel (OBS ?)"
+                # the shortcut is made by install.ps1, which cannot register the driver itself (no admin rights)
+                missing = "non installée" + (" : menu Démarrer, « CameraPro, caméra virtuelle »" if FROZEN else "")
+                self.error = missing if "not found" in str(error) else "occupée par un autre logiciel (OBS ?)"
             self.w, self.h, self.fps = w, h, fps
             self.black = np.zeros(w * h * 3 // 2, np.uint8)
             self.black[w * h :] = 128
