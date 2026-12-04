@@ -467,7 +467,7 @@ function renderChecks(s) {
   $('update').hidden = !s.update;
   if (s.update) {
     $('update').href = s.update.url;
-    $('update').textContent = `Mise à jour ${s.update.version} disponible : télécharger`;
+    $('update').textContent = `Mise à jour ${s.update.version} disponible : comment l'installer`;
   }
   const master = $('master');
   master.classList.toggle('stop', running.length > 0);

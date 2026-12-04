@@ -5,10 +5,12 @@
 
 To publish it (the installed copies then offer the update at their next start):
 bump VERSION in server.py, build, and
-    gh release create v<VERSION> dist\\CameraPro-Setup.exe --title "CameraPro <VERSION>" --generate-notes
+    gh release create v<VERSION> dist\\CameraPro-Setup.exe dist\\CameraPro-windows.zip --title "CameraPro <VERSION>" --generate-notes
+Both files must keep these names: install.ps1 and the README's link fetch them from the latest release.
 """
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -29,4 +31,7 @@ subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "
                 "--add-data", "assets/face_detection_yunet_2023mar.onnx;assets",  # faces.py reads it at start
                 "server.py"], cwd=ROOT, check=True)
 subprocess.run([str(compiler), f"/DAppVersion={version}", "installer.iss"], cwd=ROOT, check=True)
-print(f"\nCameraPro {version}: {ROOT / 'dist' / 'CameraPro-Setup.exe'}")
+# The same program as a plain zip, for install.ps1: fetched by PowerShell instead of a browser,
+# it is not marked "from the Internet", so SmartScreen does not stop it and no admin right is needed.
+shutil.make_archive(str(ROOT / "dist" / "CameraPro-windows"), "zip", ROOT / "dist" / "CameraPro")
+print(f"\nCameraPro {version}: {ROOT / 'dist' / 'CameraPro-Setup.exe'} and CameraPro-windows.zip")

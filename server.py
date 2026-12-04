@@ -44,7 +44,7 @@ from alerts import KINDS, Alerts
 from faces import Faces
 from scenes import FITS, TRANSITIONS, Compositor, clean_layers, even, planes
 
-VERSION = "1.0.7"  # also read by build.py; a release is tagged "v" + this
+VERSION = "1.0.8"  # also read by build.py; a release is tagged "v" + this
 RELEASES = "https://api.github.com/repos/tomDeprez/CameraPro/releases/latest"
 FROZEN = getattr(sys, "frozen", False)  # True in the installed program (PyInstaller), False when run from source
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))  # the pages and scripts served to browsers
@@ -754,6 +754,13 @@ async def phone_socket(request):
         async for message in ws:
             if message.type == WSMsgType.TEXT:
                 report = json.loads(message.data)
+                wanted, c = report.get("set"), studio.camera(cam)
+                if isinstance(wanted, dict):  # the frame rate picked on the phone itself; the panel shows it too
+                    if c and wanted.get("fps") in (30, 60):
+                        c["fps"] = wanted["fps"]
+                        studio.save()
+                        await studio.configure()
+                    continue
                 phone.dropped += int(report.get("dropped", 0))
                 phone.mic = bool(report.get("mic"))
             elif message.type == WSMsgType.BINARY and message.data and cam in studio.on_air():
@@ -1237,16 +1244,15 @@ assert newer("1.0.1", "1.0.0") and newer("1.10.0", "1.9.9") and not newer("1.0.0
 
 
 async def find_update(studio):
-    """Asks GitHub for the latest release; the panel offers the installer when it is newer than this copy."""
+    """Asks GitHub for the latest release; the panel says so when it is newer than this copy."""
     try:
         async with studio.chat.session.get(RELEASES, timeout=aiohttp.ClientTimeout(total=10),
                                            headers={"Accept": "application/vnd.github+json"}) as response:
             release = await response.json()
         latest = release["tag_name"].lstrip("v")
         if newer(latest, VERSION):
-            installer = next((a["browser_download_url"] for a in release["assets"] if a["name"].endswith(".exe")),
-                             release["html_url"])
-            studio.update = {"version": latest, "url": installer}
+            # the page that gives the install command: run again, it updates without a security warning
+            studio.update = {"version": latest, "url": "https://github.com/tomDeprez/CameraPro#installer"}
     except (aiohttp.ClientError, asyncio.TimeoutError, AttributeError, KeyError, TypeError, ValueError):
         pass  # offline, or no release yet: nothing to offer
 

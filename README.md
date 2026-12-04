@@ -28,7 +28,7 @@
 
 | | |
 |---|---|
-| **Téléphone en webcam** | Ouvrez un lien sur le téléphone : sa caméra arrière devient une webcam `OBS Virtual Camera` dans Teams, Zoom, Discord, etc. Encodage matériel H.264 sur le téléphone, définition et débit au choix. |
+| **Téléphone en webcam** | Ouvrez un lien sur le téléphone : sa caméra arrière devient une webcam `OBS Virtual Camera` dans Teams, Zoom, Discord, etc. Encodage matériel H.264 sur le téléphone, définition et débit au choix. La caméra (grand angle, ultra grand angle, frontale) et les 30 ou 60 images par seconde se choisissent sur le téléphone même. |
 | **Écran d'un autre PC** | Même lien, type « Ordinateur » : l'autre PC partage son écran ou son jeu, avec le son. Le PC de jeu ne fait que capturer, la régie encode les lives. |
 | **Plusieurs sources** | Autant de téléphones et d'écrans que voulu, chacun avec sa définition, ses images par seconde et sa qualité. Un clic pour changer de source en plein direct. |
 | **Multistream** | Twitch, Kick, TikTok ou tout autre serveur RTMP en même temps, jusqu'à 8 lives, plusieurs comptes par plateforme. Chacun dans son format : 1920 × 1080 horizontal, 1080 × 1920 vertical, débit et cadrage au choix. |
@@ -42,18 +42,38 @@
 
 ## Installer
 
-1. Téléchargez **[CameraPro-Setup.exe](https://github.com/tomDeprez/CameraPro/releases/latest/download/CameraPro-Setup.exe)**
-   et lancez-le. L'installeur ouvre le port des téléphones dans le pare-feu et ajoute CameraPro au menu Démarrer.
-2. Installez [OBS Studio](https://obsproject.com/fr) si ce n'est pas fait : CameraPro utilise son pilote de caméra
+Ouvrez **PowerShell** (menu Démarrer, tapez « PowerShell ») et collez cette ligne :
+
+```powershell
+irm https://raw.githubusercontent.com/tomDeprez/CameraPro/main/install.ps1 | iex
+```
+
+Elle télécharge CameraPro, l'installe pour votre compte et le démarre. Pas besoin d'être administrateur, et pas
+d'alerte « Windows a protégé votre ordinateur » : rien ne passe par le navigateur. La même ligne met à jour.
+
+Ensuite :
+
+1. Installez [OBS Studio](https://obsproject.com/fr) si ce n'est pas fait : CameraPro utilise son pilote de caméra
    virtuelle (OBS n'a pas besoin de tourner).
-3. Pour les lives, installez [FFmpeg](https://ffmpeg.org/) : `winget install Gyan.FFmpeg`.
+2. Pour les lives, installez [FFmpeg](https://ffmpeg.org/) : `winget install Gyan.FFmpeg`.
+3. Pour connecter un téléphone, ouvrez le port 8443 du pare-feu, dans un PowerShell administrateur :
+   `New-NetFirewallRule -DisplayName "CameraPro" -Direction Inbound -Protocol TCP -LocalPort 8443 -Action Allow`
 
-L'installeur n'est pas signé : Windows SmartScreen affiche « Windows a protégé votre ordinateur ». Cliquez sur
-**Informations complémentaires**, puis **Exécuter quand même**.
+Pour désinstaller :
+`& ([scriptblock]::Create((irm https://raw.githubusercontent.com/tomDeprez/CameraPro/main/install.ps1))) -Uninstall`
 
-**Mises à jour.** À chaque démarrage, la version installée regarde si une version plus récente est publiée ici et
-affiche alors un bouton de téléchargement dans la régie. Relancer l'installeur par-dessus met à jour sans perdre vos
-réglages (ils sont dans `%APPDATA%\CameraPro`).
+**Autre voie : l'installeur classique.**
+[CameraPro-Setup.exe](https://github.com/tomDeprez/CameraPro/releases/latest/download/CameraPro-Setup.exe) demande
+les droits d'administrateur et ouvre lui-même le pare-feu. Il n'est pas signé : SmartScreen affiche « Windows a
+protégé votre ordinateur », cliquez sur **Informations complémentaires** puis **Exécuter quand même**.
+
+Si Windows refuse quand même de lancer CameraPro avec un message sur le **contrôle intelligent des applications**
+(Smart App Control), c'est que ce réglage de Windows 11 bloque tout programme non signé : il n'y a pas d'autre
+solution que de le désactiver (Sécurité Windows, Contrôle des applications et du navigateur).
+
+**Mises à jour.** À chaque démarrage, la version installée regarde si une version plus récente est publiée ici et le
+signale dans la régie. Relancer la ligne d'installation met à jour sans perdre vos réglages (ils sont dans
+`%APPDATA%\CameraPro`).
 
 CameraPro tourne sans fenêtre : la régie s'ouvre dans le navigateur, et le bouton **Quitter** l'arrête.
 

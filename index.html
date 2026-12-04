@@ -21,7 +21,10 @@
   #tally.live { background: #ff4057; }
   #bar button { flex: 1; font: inherit; color: inherit; background: rgba(255, 255, 255, .08); border: 1px solid rgba(255, 255, 255, .2);
                 border-radius: 12px; padding: 10px 14px; min-height: 46px; }
-  button:focus-visible { outline: 2px solid #3de1ff; outline-offset: 3px; }
+  #bar label { flex: 1; display: grid; gap: 3px; font-size: 12px; color: #a7a3bd; }
+  #bar select { font: inherit; font-size: 15px; color: #f3f1fb; background: #17141f; border: 1px solid rgba(255, 255, 255, .2);
+                border-radius: 12px; padding: 0 10px; min-height: 46px; min-width: 0; width: 100%; }
+  button:focus-visible, select:focus-visible { outline: 2px solid #3de1ff; outline-offset: 3px; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -36,24 +39,27 @@
 </div>
 <div id="bar">
   <div id="status" role="status" aria-live="polite"><span id="tally"></span><span id="text">Connexion au PC…</span></div>
-  <button id="flip" type="button">Changer de caméra</button>
+  <label id="camera-choice">Caméra <select id="camera"></select></label>
+  <label id="fps-choice">Images par seconde <select id="fps"><option>30</option><option>60</option></select></label>
   <button id="mic" type="button" aria-pressed="false">Activer le micro</button>
 </div>
 <script>
 const video = document.getElementById('video');
 const shareButton = document.getElementById('share');
 const noSound = document.getElementById('nosound');
-const flipButton = document.getElementById('flip');
+const cameraSelect = document.getElementById('camera');
+const fpsSelect = document.getElementById('fps');
 const micButton = document.getElementById('mic');
 const tally = document.getElementById('tally');
 const say = text => { document.getElementById('text').textContent = text; };
 
 let config = null;           // kind (camera or screen), picture size, frame rate, bitrate, "live" flag: sent by the PC
-let facing = 'environment';  // the rear camera is the good one
+let chosen = '';             // id of the camera picked on this phone; none: the rear one, the good one
+try { chosen = localStorage.getItem('camera') || ''; } catch (error) { /* private browsing */ }
 let run = 0;                 // bumped on restart so the previous frame loop stops
 let ws, stream = null, encoder, encoded = null, configuring = false, needKey = true, bytes = 0, frames = 0, dropped = 0;
 let held = null;             // last screen picture: a still screen sends nothing, yet a keyframe may be wanted
-let sound = null, soundNote = '';
+let sound = null, soundNote = '', rateNote = '';
 
 function connect() {
   ws = new WebSocket(`wss://${location.host}${location.pathname.replace(/\/$/, '')}/ws`);
@@ -68,6 +74,7 @@ function connect() {
     if (message.live) needKey = true;
     config = message;
     tally.classList.toggle('live', config.live);
+    fpsSelect.value = config.fps;
     if (capture) start(false);
   };
   ws.onclose = () => setTimeout(connect, 1000);
@@ -151,7 +158,7 @@ async function start(clicked) {
   stream = held = encoded = null;
   video.srcObject = null;
   const screen = config.kind === 'screen';
-  flipButton.hidden = micButton.hidden = screen;
+  micButton.hidden = document.getElementById('camera-choice').hidden = document.getElementById('fps-choice').hidden = screen;
   shareButton.hidden = !screen;
   noSound.hidden = true;
   if (screen) {
@@ -168,8 +175,14 @@ async function start(clicked) {
           video: { ...picture, displaySurface: 'monitor' }, systemAudio: 'include',
           audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false },
         })
-      : await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: facing }, ...picture } });
+      : await navigator.mediaDevices.getUserMedia({ audio: false, video: {
+          ...(chosen ? { deviceId: { exact: chosen } } : { facingMode: { ideal: 'environment' } }), ...picture } });
   } catch (error) {
+    if (!screen && chosen) {  // the camera picked earlier is gone (another phone, a reset): back to the rear one
+      chosen = '';
+      try { localStorage.removeItem('camera'); } catch (ignored) { /* private browsing */ }
+      return start(false);
+    }
     say((screen ? 'Partage refusé : ' : 'Caméra refusée : ') + error.message);
     return;
   }
@@ -197,7 +210,17 @@ async function start(clicked) {
     video.srcObject = stream;
     await video.play().catch(() => {});
     pumpVideo(mine);
+    listCameras(stream.getVideoTracks()[0].getSettings());
   }
+}
+
+// The phone's cameras (wide, ultra wide, front...) in the menu; their names are only given once the camera is allowed.
+async function listCameras(current) {
+  const cameras = (await navigator.mediaDevices.enumerateDevices()).filter(device => device.kind === 'videoinput');
+  cameraSelect.replaceChildren(...cameras.map((device, index) => new Option(device.label || `Caméra ${index + 1}`, device.deviceId)));
+  cameraSelect.value = current.deviceId;
+  // A phone that cannot give the rate asked for says so here, instead of leaving a silent 30.
+  rateNote = current.frameRate && current.frameRate < config.fps - 1 ? `cette caméra donne ${Math.round(current.frameRate)} images/s au plus à cette définition` : '';
 }
 
 // Sound: raw 48 kHz mono samples in 20 ms blocks (first byte 1 = sound). No codec:
@@ -270,10 +293,13 @@ function keepAwake() {
 if (!window.VideoEncoder || !video.requestVideoFrameCallback) {
   say('Navigateur non supporté : utilisez Chrome ou Edge (Android, PC) ou Safari 16.4+ (iPhone).');
 } else {
-  flipButton.onclick = () => {
-    facing = facing === 'environment' ? 'user' : 'environment';
+  cameraSelect.onchange = () => {
+    chosen = cameraSelect.value;
+    try { localStorage.setItem('camera', chosen); } catch (error) { /* private browsing */ }
     if (config) start(false);
   };
+  // The frame rate belongs to the source's settings on the PC: ask it, and it answers with the new settings.
+  fpsSelect.onchange = () => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ set: { fps: Number(fpsSelect.value) } })); };
   shareButton.onclick = document.getElementById('reshare').onclick = () => start(true);
   micButton.onclick = () => setMic(!sound);
   // Browsers only let sound start after a touch.
@@ -296,7 +322,7 @@ if (!window.VideoEncoder || !video.requestVideoFrameCallback) {
   setInterval(() => {
     const online = ws.readyState === WebSocket.OPEN;
     if (online) ws.send(JSON.stringify({ dropped, mic: !!sound && sound.context.state === 'running' }));
-    const note = soundNote ? ` · ${soundNote}` : '';
+    const note = [soundNote, rateNote].filter(Boolean).map(text => ` · ${text}`).join('');
     if (!online) say('PC injoignable, nouvelle tentative…');
     else if (!config) say('Connexion au PC…');
     else if (!stream) say(config.kind === 'screen' ? 'Cliquez sur « Partager mon écran », puis choisissez l\'écran ou la fenêtre du jeu.' : 'Démarrage de la caméra…');
