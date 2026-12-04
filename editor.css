@@ -41,8 +41,10 @@
 .toolbar .ghost { height: 40px; }
 .toolbar .danger:hover { border-color: var(--bad); color: var(--bad); }
 
-.boards { display: grid; gap: 18px; align-items: start; }
-.board-col { min-width: 0; }
+/* One canvas per live, each as wide as its shape asks (--shape: width / height), so a row of them
+   shares one height; they wrap onto more rows when there are many lives. */
+.boards { display: flex; flex-wrap: wrap; gap: 18px; align-items: flex-start; }
+.board-col { flex: var(--shape) 1 calc(var(--shape) * 220px); min-width: 0; max-width: calc(var(--shape) * 420px); }
 .board-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-bottom: 8px; min-height: 30px; }
 .board-head span { white-space: nowrap; }
 .board-head .mark { width: 26px; height: 26px; border-radius: 8px; font-size: 12px; flex: none; }
@@ -82,6 +84,5 @@
 
 @media (max-width: 1080px) {
   .editor { grid-template-columns: 1fr; }
-  .boards { grid-template-columns: 1fr !important; }
   .board { max-width: 520px; }
 }

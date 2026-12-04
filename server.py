@@ -26,7 +26,6 @@ import urllib.error
 import urllib.request
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
-from fractions import Fraction
 from pathlib import Path
 
 import aiohttp
@@ -45,7 +44,7 @@ from alerts import KINDS, Alerts
 from faces import Faces
 from scenes import FITS, TRANSITIONS, Compositor, clean_layers, even, planes
 
-VERSION = "1.0.6"  # also read by build.py; a release is tagged "v" + this
+VERSION = "1.0.7"  # also read by build.py; a release is tagged "v" + this
 RELEASES = "https://api.github.com/repos/tomDeprez/CameraPro/releases/latest"
 FROZEN = getattr(sys, "frozen", False)  # True in the installed program (PyInstaller), False when run from source
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))  # the pages and scripts served to browsers
@@ -63,6 +62,23 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 SOCKET_BUFFER = 8 << 20  # room for a whole raw picture on the local sockets feeding ffmpeg
 # A source is a phone camera or another computer's screen; each has its own capture settings.
 SOURCE = {"kind": "camera", "width": 1920, "height": 1080, "fps": 30, "quality": "high", "enhance": False}
+# What a new live starts with on each platform. Several lives may be on one platform (two Twitch
+# accounts); "Autre" is any other RTMP server, YouTube for instance.
+LIVES = {
+    "Twitch": {"url": "rtmp://live.twitch.tv/app", "width": 1920, "height": 1080, "kbps": 6000},
+    "Kick": {"url": "", "width": 1920, "height": 1080, "kbps": 6000},
+    # mode "key": server and key typed in. "streamlabs": a live opened through Streamlabs at each start.
+    "TikTok": {"url": "", "width": 1080, "height": 1920, "kbps": 4500, "mode": "key", "title": "", "category": ""},
+    "Autre": {"url": "", "width": 1920, "height": 1080, "kbps": 6000},
+}
+MOST_LIVES = 8  # each one is a video encoder running; a laptop's graphics chip holds a handful
+
+
+def new_live(number, platform, name):
+    return {"id": number, "name": name, "platform": platform, "key": "", "channel": "", "fps": 30, "fit": "fill",
+            **LIVES[platform]}
+
+
 DEFAULTS = {
     "width": 1920, "height": 1080, "fps": 30, "audio_device": "",  # the program picture
     "cameras": [{"id": 1, **SOURCE}], "live": 1,
@@ -73,16 +89,7 @@ DEFAULTS = {
     # a program that only takes a camera (TikTok LIVE Studio) can broadcast the scenes.
     "camera_shows": 0,
     "alerts": False,  # banners and jingles for follows, subscriptions, gifts, raids and cheers
-    "streams": [
-        {"id": 1, "name": "Twitch", "url": "rtmp://live.twitch.tv/app", "key": "", "channel": "",
-         "width": 1920, "height": 1080, "fps": 30, "kbps": 6000, "fit": "fill"},
-        {"id": 2, "name": "Kick", "url": "", "key": "", "channel": "",
-         "width": 1920, "height": 1080, "fps": 30, "kbps": 6000, "fit": "fill"},
-        {"id": 3, "name": "TikTok", "url": "", "key": "", "channel": "",
-         "width": 1080, "height": 1920, "fps": 30, "kbps": 4500, "fit": "fill",
-         # "key": server and key typed in. "streamlabs": a live opened through Streamlabs at each start.
-         "mode": "key", "title": "", "category": ""},
-    ],
+    "streams": [new_live(1, "Twitch", "Twitch"), new_live(2, "Kick", "Kick"), new_live(3, "TikTok", "TikTok")],
 }
 
 
@@ -556,11 +563,14 @@ class Studio:
         DATA.mkdir(parents=True, exist_ok=True)
         self.path = DATA / "settings.json"
         self.update = None  # {"version", "url"} once a newer release is known
+        self.clock = 0  # ticks the program clock managed in the last second; below the frame rate, the PC is overloaded
         self.signing_in = None  # the verifier of a Streamlabs sign-in in progress
         self.opened = {}  # live id -> id of the TikTok live Streamlabs opened for it, to end it with
         self.quit = asyncio.Event()
         saved = json.loads(self.path.read_text("utf-8")) if self.path.exists() else {}
         self.settings = {**json.loads(json.dumps(DEFAULTS)), **saved}
+        for conf in self.settings["streams"]:  # lives saved before a live had a platform were named after it
+            conf.setdefault("platform", conf["name"] if conf["name"] in LIVES else "Autre")
         self.pool = ThreadPoolExecutor(max_workers=1)  # everything touching the decoder and the camera
         self.phones, self.streams = {}, {}
         self.output, self.audio, self.chat = Output(), Audio(), Chat()
@@ -660,6 +670,7 @@ class Studio:
             "templates": s["templates"], "template": s["template"],
             "version": VERSION, "update": self.update,
             "streamlabs": bool(s.get("streamlabs_token")),  # signed in; the token itself never leaves the server
+            "clock": self.clock,
             "audio": {"devices": [d["name"] for d in self.audio.outputs()], "level": self.audio.level(),
                       "error": self.audio.error},
             "chat": {"messages": [] if after is None else self.chat.since(after), "sources": self.chat.summary()},
@@ -673,6 +684,7 @@ def program(studio):
     """Clock of the outputs: per tick, one program frame and its slice of sound for each running
     live, and the virtual camera's picture when it is set to show a live's scene."""
     due, painter, default, shown = time.perf_counter(), None, whole("fill"), None
+    ticks, second = 0, time.perf_counter()
     while True:
         s, out = studio.settings, studio.output
         fps = out.fps
@@ -680,8 +692,14 @@ def program(studio):
         wait = due - time.perf_counter()
         if wait > 0:
             time.sleep(wait)
-        else:
-            due = time.perf_counter()  # fell behind: resume from now instead of bursting
+        elif wait < -1:
+            due = time.perf_counter()  # a second behind (the PC slept): start again from now
+        # Otherwise a late tick is followed at once by the next ones. ffmpeg dates pictures by
+        # counting them, so a live must get exactly `fps` of them a second: every tick given up
+        # puts its clock behind real time, and viewers see the picture freeze, then jump.
+        ticks += 1
+        if time.perf_counter() - second >= 1:
+            studio.clock, ticks, second = ticks, 0, time.perf_counter()
         live = [stream for stream in list(studio.streams.values()) if stream.active]
         on_camera = next((c for c in s["streams"] if c["id"] == s["camera_shows"]), None)
         out.scene = bool(on_camera)
@@ -922,13 +940,16 @@ def jpeg(slot, image, w, h, side=PREVIEW_SIDE):
     hit = _jpegs.get(slot)
     if hit and hit[0] is image:
         return hit[1]
-    shrink = min(1, side / max(w, h))
-    frame = av.VideoFrame.from_ndarray(image.reshape(h * 3 // 2, w), "yuv420p")
-    frame = frame.reformat(even(w * shrink), even(h * shrink), "yuvj420p", interpolation="BICUBIC")
-    ctx = av.CodecContext.create("mjpeg", "w")
-    ctx.width, ctx.height, ctx.pix_fmt, ctx.time_base = frame.width, frame.height, "yuvj420p", Fraction(1, 25)
-    ctx.bit_rate, ctx.options = 40_000_000, {"qmin": "2", "qmax": "4"}  # sharp: it is how the picture gets judged
-    data = b"".join(bytes(packet) for packet in ctx.encode(frame) + ctx.encode(None))
+    shrink, pixels = min(1, side / max(w, h)), image
+    if shrink < 1:  # reduced plane by plane, before the colour conversion: fewer pixels to convert and to encode
+        sw, sh = even(w * shrink), even(h * shrink)
+        pixels = np.empty(sw * sh * 3 // 2, np.uint8)
+        for big, little in zip(planes(image, w, h), planes(pixels, sw, sh)):
+            cv2.resize(big, little.shape[::-1], dst=little, interpolation=cv2.INTER_AREA)
+        w, h = sw, sh
+    # OpenCV's encoder (libjpeg-turbo): less than half the processor time of ffmpeg's for the same picture
+    bgr = cv2.cvtColor(pixels.reshape(h * 3 // 2, w), cv2.COLOR_YUV2BGR_I420)
+    data = cv2.imencode(".jpg", bgr, (cv2.IMWRITE_JPEG_QUALITY, 88))[1].tobytes()
     _jpegs[slot] = image, data
     return data
 
@@ -976,7 +997,7 @@ async def preview(request):
                 data = await loop.run_in_executor(None, jpeg, *current)
                 await response.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n"
                                      % len(data) + data + b"\r\n")
-            await asyncio.sleep(0.05 if conf else 0.04)
+            await asyncio.sleep(0.05)
     except ConnectionError:
         pass  # the panel closed or changed what it shows
     finally:
@@ -1061,6 +1082,39 @@ async def panel_file(request):
     return web.FileResponse(HERE / request.match_info["name"], headers={"Cache-Control": "no-store"})
 
 
+async def add_stream(request):
+    """One more live: another account, or another platform."""
+    studio, platform = request.app[STUDIO], (await request.json()).get("platform")
+    streams = studio.settings["streams"]
+    if platform not in LIVES:
+        raise web.HTTPBadRequest(text="Plateforme inconnue.")
+    if len(streams) >= MOST_LIVES:
+        raise web.HTTPBadRequest(text=f"{MOST_LIVES} lives au maximum.")
+    same = sum(conf["platform"] == platform for conf in streams)
+    streams.append(new_live(max((conf["id"] for conf in streams), default=0) + 1, platform,
+                            f"{platform} {same + 1}" if same else platform))
+    studio.save()
+    return reply(studio)
+
+
+async def remove_stream(request):
+    studio = request.app[STUDIO]
+    conf = studio.stream_conf(request)
+    run = studio.streams.get(conf["id"])
+    if run and run.active:
+        raise web.HTTPConflict(text="Arrêtez ce live avant de le retirer.")
+    s = studio.settings
+    s["streams"].remove(conf)
+    studio.streams.pop(conf["id"], None)
+    for template in s["templates"]:  # its scenes go with it
+        template["scenes"].pop(str(conf["id"]), None)
+    if s["camera_shows"] == conf["id"]:
+        s["camera_shows"] = 0
+    studio.save()
+    studio.chat.follow(s["streams"])
+    return reply(studio)
+
+
 async def set_stream(request):
     studio, body = request.app[STUDIO], await request.json()
     conf = studio.stream_conf(request)
@@ -1092,6 +1146,7 @@ async def set_stream(request):
     if fps not in (30, 60) or not 300 <= kbps <= 40000:
         raise web.HTTPBadRequest(text="Débit entre 300 et 40000 kbit/s, 30 ou 60 images par seconde.")
     channel = str(body.get("channel", conf["channel"])).strip().lstrip("@").lower()
+    conf["name"] = str(body.get("name", conf["name"])).strip()[:30] or conf["name"]
     if body.get("mode") in ("key", "streamlabs"):
         conf["mode"] = body["mode"]
     for field, longest in (("title", 100), ("category", 50)):
@@ -1236,6 +1291,7 @@ async def serve():
         web.post("/api/cameras", add_camera), web.delete(r"/api/cameras/{id:\d+}", remove_camera),
         web.post(r"/api/cameras/{id:\d+}", set_camera),
         web.post(r"/api/cameras/{id:\d+}/live", set_live), web.post(r"/api/streams/{id:\d+}", set_stream),
+        web.post("/api/streams", add_stream), web.delete(r"/api/streams/{id:\d+}", remove_stream),
         web.post(r"/api/streams/{id:\d+}/start", start_stream),
         web.post(r"/api/streams/{id:\d+}/stop", stop_stream),
         web.get(r"/{name:editor\.(?:js|css)}", panel_file), web.get("/api/thumbs", thumbs),

@@ -238,31 +238,38 @@ class Chat:
         return [message for message in self.messages if message["n"] > after]
 
     def summary(self):
-        return [{"name": name, "viewers": source["viewers"], "note": source["note"]}
-                for name, source in self.sources.items()]
+        return [{"name": source["name"], "platform": source["platform"], "viewers": source["viewers"],
+                 "note": source["note"]} for source in self.sources.values()]
 
     def follow(self, confs):
-        """Match the running connectors to the channel names set on the streams."""
+        """Match the running connectors to the lives: one per live that has a channel name.
+
+        Each conf needs "id", "name", "platform" and "channel"; several lives may be on one platform.
+        """
         if self.session is None:
             self.session = aiohttp.ClientSession()
-        for conf in confs:
-            name, channel = conf["name"], conf.get("channel", "")
-            current = self.sources.get(name)
-            if current and current["channel"] == channel:
-                continue
-            if current:
+        wanted = {conf["id"]: conf for conf in confs}
+        for key in list(self.sources):
+            conf, current = wanted.get(key), self.sources[key]
+            if conf and (current["channel"], current["platform"]) == (conf.get("channel", ""), conf["platform"]):
+                current["name"] = conf["name"]  # only renamed: the connection stays
+                del wanted[key]
+            else:
                 for task in current["tasks"]:
                     task.cancel()
-                del self.sources[name]
+                del self.sources[key]
+        for key, conf in wanted.items():
+            channel, platform = conf.get("channel", ""), conf["platform"]
             if not channel:
                 continue
-            source = self.sources[name] = {"channel": channel, "viewers": None, "note": "connexion…", "tasks": []}
-            if name not in PLATFORMS:
-                source["note"] = "chat pas encore branché"
-            elif not re.fullmatch(PLATFORMS[name][2], channel):
+            source = self.sources[key] = {"name": conf["name"], "platform": platform, "channel": channel,
+                                          "viewers": None, "note": "connexion…", "tasks": []}
+            if platform not in PLATFORMS:
+                source["note"] = "chat non disponible pour cette plateforme"
+            elif not re.fullmatch(PLATFORMS[platform][2], channel):
                 source["note"] = "nom de chaîne invalide"
             else:
-                listen, viewers, _ = PLATFORMS[name]
+                listen, viewers, _ = PLATFORMS[platform]
                 source["tasks"] = [asyncio.create_task(self._listen(source, listen)),
                                    asyncio.create_task(self._count(source, viewers))]
 

@@ -368,21 +368,20 @@ function renderBoards(s) {
   if (key === boardsKey) return;
   boardsKey = key;
   if (!draft) {
-    boards.style.gridTemplateColumns = '1fr';
     boards.replaceChildren(el('p', 'hint', 'Un template donne une scène à chaque live : quelles sources, où, avec quel contour. ' +
       'Choisissez un modèle dans la liste de gauche pour commencer, puis arrangez-le ici. ' +
       'Créez-en plusieurs et passez de l\'un à l\'autre pendant le direct.'));
     return;
   }
-  boards.style.gridTemplateColumns = s.streams.map(x => `${x.width / x.height}fr`).join(' ');
   boards.classList.toggle('swap', shownId !== editId);  // a short fade when another template is opened
   shownId = editId;
   const r = roles(s);
   boards.replaceChildren(...s.streams.map(x => {
     const column = el('div', 'board-col');
+    column.style.setProperty('--shape', x.width / x.height);
     const head = el('div', 'board-head');
-    const mark = el('span', 'mark', x.name[0]);
-    mark.style.background = BRANDS[x.name] || 'var(--violet)';
+    const mark = el('span', 'mark', x.platform[0]);
+    mark.style.background = BRANDS[x.platform] || 'var(--violet)';
     head.append(mark, el('b', '', x.name), el('span', '', `${x.width} × ${x.height}`));
     const layers = draft[x.id] || [];
     if (busy(x) && !x.composed && layers.length) head.append(el('span', 'warn', 'Relancez ce live pour appliquer la scène.'));
